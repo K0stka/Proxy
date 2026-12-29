@@ -215,3 +215,21 @@ test('short edge interruptions do not produce outage alerts', async (t) => {
   await f.discord.checkEdge();
   assert.equal(f.archive.alertsAfter(0).length, 0);
 });
+
+test('turning off a route check ends its alert without a recovery message', async (t) => {
+  const f = fixture(t);
+  await enable(f);
+  f.world.routes = [{ id: 'bot', name: 'Bot', published: true }];
+  f.world.health.backends = { bot: true };
+  await f.tick();
+  f.world.health.backends = { bot: false };
+  await f.tick(15);
+  assert.equal(f.messages().length, 1);
+  assert.equal(f.discord.status().active.length, 1);
+  f.store.set('unchecked', ['bot']);
+  assert.equal(f.discord.status().active.length, 0);
+  await f.tick(20);
+  f.world.health.backends = { bot: true };
+  await f.tick(20);
+  assert.equal(f.messages().length, 1);
+});

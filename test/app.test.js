@@ -1248,3 +1248,23 @@ test('unexpected errors are logged without their messages or query strings', asy
   assert.match(logged[0], /^Request failed: GET \/api\/state TypeError\n\s+at /);
   assert.doesNotMatch(logged[0], /secret/);
 });
+
+test('a route can be excluded from availability checks without touching the edge or the route', async (t) => {
+  const f = await fixture(t);
+  const created = await (await f.request('/api/routes', { method: 'POST', body: route() })).json();
+  const snapshot = JSON.stringify(f.store.snapshot());
+  const set = (check) => f.request(`/api/routes/${created.id}/check`, { method: 'PUT', body: { check } });
+  f.store.set('discord-state', { cursor: 0, conditions: { [`backend:${created.id}`]: { since: 1, notified: 2, title: 'x' } }, outbox: [], known: [created.id], updateFailed: null });
+  assert.equal((await set(false)).status, 200);
+  assert.deepEqual((await (await f.request('/api/state')).json()).unchecked, [created.id]);
+  assert.deepEqual(f.store.get('discord-state').conditions, {});
+  assert.deepEqual(f.store.get('discord-state').outbox, []);
+  assert.equal(JSON.stringify(f.store.snapshot()), snapshot);
+  assert.equal(f.applies.length, 0);
+  assert.equal((await set('no')).status, 400);
+  assert.equal((await set(true)).status, 200);
+  assert.deepEqual((await (await f.request('/api/state')).json()).unchecked, []);
+  await set(false);
+  assert.equal((await f.request(`/api/routes/${created.id}`, { method: 'DELETE' })).status, 200);
+  assert.deepEqual(f.store.get('unchecked'), []);
+});

@@ -108,6 +108,10 @@ export function createApp({
     if (JSON.stringify(discord.status()) !== before) publishUpdate('notifications');
   }).catch(() => {}), 10000);
   notificationTimer.unref();
+  function setChecked(id, check) {
+    const others = store.get('unchecked', []).filter((other) => other !== id);
+    store.set('unchecked', check ? others : [...others, id]);
+  }
   function configuredFolders() {
     const snapshot = store.snapshot();
     const folders = new Map(snapshot.sites.map((site) => [site.directory, site]));
@@ -439,6 +443,8 @@ export function createApp({
           json(res, {
             ...store.snapshot(),
             settings: settingsFromPolicy(policy),
+            // Routes whose backend the owner does not want checked; kept outside the route schema.
+            unchecked: store.get('unchecked', []),
 
             discovery: discovery.status(),
             domains: await certStatus(),
@@ -604,7 +610,7 @@ export function createApp({
           return;
         }
         const match = path.match(
-          /^\/api\/routes\/([0-9a-f-]{36})(?:\/(publish|disable|probe|sync))?$/,
+          /^\/api\/routes\/([0-9a-f-]{36})(?:\/(publish|disable|probe|sync|check))?$/,
         );
         if (match) {
           const [, id, operation] = match,
@@ -625,6 +631,12 @@ export function createApp({
                 body: { host: route.targetHost, port: route.targetPort },
                 timeout: 5000,
               });
+            }
+            if (operation === 'check' && req.method === 'PUT') {
+              if (typeof input.check !== 'boolean') throw new Problem(400, 'Choose whether to check this route');
+              setChecked(id, input.check);
+              if (!input.check) discord.forget(id);
+              return { ok: true };
             }
             if (operation === 'sync' && req.method === 'POST') {
               if (route.kind !== 'static' || !route.published)
@@ -664,6 +676,7 @@ export function createApp({
               else store.transaction(() => {
                 store.set('snapshot', next);
               });
+              setChecked(id, true);
               return { ok: true };
             }
             throw new Problem(405, 'Method not allowed');

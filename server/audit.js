@@ -18,7 +18,7 @@ export function auditEvent(path, method) {
   if (path.startsWith('/api/auth/')) return authEvents.get(path.slice(10)) ?? null;
   if (/^\/api\/security\/(policy|release|update)$/.test(path)) return 'admin.security.changed';
   if (/^\/api\/notifications\/discord(?:\/test)?$/.test(path)) return 'admin.notifications.changed';
-  if (/^\/api\/routes(?:\/[0-9a-f-]{36}(?:\/(publish|disable|sync))?)?$/.test(path))
+  if (/^\/api\/routes(?:\/[0-9a-f-]{36}(?:\/(publish|disable|sync|check))?)?$/.test(path))
     return 'admin.routes.changed';
   if (/^\/api\/(settings|preferences|domains(?:\/[^/]+)?|sites\/(config|pull)|reconcile|certificates\/retry)$/.test(path))
     return 'admin.configuration.changed';

@@ -1,13 +1,18 @@
 import React, { useState } from 'react';
 import { Alert, Paper, Tooltip } from '@mantine/core';
-import { ArrowUpRight, ChevronLeft, ChevronRight, ChevronsLeft, Download } from 'lucide-react';
+import {
+  Activity, ArrowLeftRight, ArrowUpRight, ChevronLeft, ChevronRight, ChevronsLeft, Download, FileText, Gavel, Globe,
+  Layers, Link, Monitor, Server, ShieldAlert, Slash, Tag, TriangleAlert, User,
+} from 'lucide-react';
+import { ValueMenu } from './values.jsx';
+import { hide, showOnly } from './filter-model.js';
 import { Button } from './controls.jsx';
 import Help from './help.jsx';
 import { useToast } from './toasts.jsx';
 import { api } from './api.js';
 import { ServiceTable, TrafficChart } from './log-charts.jsx';
 import { logPeriod, logPeriods } from './log-period.js';
-import { ago, formatDateTime, isSuspicious, number, percent, statusTone } from './format.js';
+import { ago, formatDateTime, isSuspicious, number, percent, splitUrl, statusTone } from './format.js';
 import { recall, remember, useDelayed, useHeld, useRemembered, useResource } from './resource.js';
 import { LoadError, ProgressBar } from './status.jsx';
 import { Chip, FilterChips, FilterMenu, PeriodPicker, SearchBox, ServicePicker } from './filters.jsx';
@@ -17,13 +22,29 @@ import AllowDialog from './allow-dialog.jsx';
 import { allowAddress, releaseBan, securityStatus } from './addresses.js';
 
 const choiceColumns = ['event', 'action', 'suspicious', 'method', 'status', 'severity', 'role'];
-const fieldLabels = { event: 'Event', action: 'Action', suspicious: 'Classification', source: 'Client IP', method: 'Method',
-  url: 'Request URL', status: 'Status', severity: 'Severity', generation: 'Generation', role: 'Role', details: 'Details' };
+const fieldLabels = { service: 'Service', event: 'Event', action: 'Action', suspicious: 'Classification', source: 'Client IP', method: 'Method',
+  host: 'Host', path: 'Path', url: 'Request URL', status: 'Status', severity: 'Severity', generation: 'Generation', role: 'Role', details: 'Details' };
+const fieldIcons = { service: Server, event: Tag, action: Gavel, suspicious: ShieldAlert, source: Monitor, method: ArrowLeftRight,
+  host: Globe, path: Slash, url: Link, status: Activity, severity: TriangleAlert, generation: Layers, role: User, details: FileText };
+const textFields = ['source', 'host', 'path', 'url', 'event', 'details', 'generation'];
 const kindFields = {
-  traffic: ['status', 'source', 'url', 'method', 'suspicious'],
-  alert: ['event', 'action', 'severity', 'source', 'url', 'method', 'status'],
-  audit: ['event', 'status', 'severity', 'source', 'url', 'method', 'generation', 'role', 'details'],
+  traffic: ['status', 'method', 'host', 'path', 'source', 'url', 'suspicious'],
+  alert: ['action', 'event', 'severity', 'source', 'host', 'path', 'url', 'method', 'status'],
+  audit: ['event', 'status', 'severity', 'source', 'url', 'path', 'method', 'generation', 'role', 'details'],
 };
+/** How often each value occurs in the rows on screen; suggestions for fields without a fixed list. */
+function seenValues(events, field) {
+  const counts = new Map();
+  for (const event of events) {
+    const { host, path } = splitUrl(event.url);
+    let value = field === 'service' ? event.service : field === 'host' ? host : field === 'path' ? path.split('?')[0]
+      : field === 'suspicious' ? (isSuspicious(event) ? 'Suspicious' : 'Normal') : event[field];
+    if (value === undefined || value === null || value === '') continue;
+    value = typeof value === 'object' ? JSON.stringify(value) : String(value);
+    counts.set(value, (counts.get(value) ?? 0) + 1);
+  }
+  return counts;
+}
 
 function alertDescription(event) {
   return ({
@@ -40,7 +61,7 @@ const extraNames = new Map();
 const initialView = (audit) => ({ period: 'today', services: null, custom: null, kind: audit ? 'administration' : 'traffic', columns: {}, page: null, previous: [] });
 
 /** Everything known about one event, with the filters and address actions it can start. */
-function EventDetail({ event, kind, names, audit, onClose, onFilter, onService }) {
+function EventDetail({ event, kind, names, audit, onClose, onFilter, services }) {
   const report = useToast();
   const [allowing, setAllowing] = useState(false), [busy, setBusy] = useState(false);
   const addressable = Boolean(event.source && /[.:]/.test(event.source));
@@ -73,12 +94,11 @@ function EventDetail({ event, kind, names, audit, onClose, onFilter, onService }
       {event.ruleUrl && <p><a href={event.ruleUrl} target="_blank" rel="noreferrer">About this rule <ArrowUpRight size={14} /></a></p>}
       <Fields items={[
         ['Time', formatDateTime(event.time)],
-        !audit && ['Service', names.get(event.service) ?? 'Previous route', onService && <>
-          <button type="button" onClick={() => act(() => onService(event.service, 'only'))}>Only this</button>
-          <button type="button" onClick={() => act(() => onService(event.service, 'hide'))}>Hide</button>
-        </>],
+        !audit && ['Service', names.get(event.service) ?? 'Previous route', services && filters('service', event.service)],
         row('Client IP', 'source', event.source, <code>{event.source}</code>),
         row('Method', 'method', event.method),
+        row('Host', 'host', splitUrl(event.url).host),
+        row('Path', 'path', splitUrl(event.url).path.split('?')[0], <code>{splitUrl(event.url).path.split('?')[0]}</code>),
         row('Request URL', 'url', event.url, <code>{event.url}</code>),
         row('HTTP status', 'status', event.status),
         row('Event', 'event', event.event),
@@ -117,12 +137,14 @@ export default function Monitoring({ state, audit = false, view = null, serviceF
   const kind = view ?? filters.kind, type = audit ? 'audit' : kind === 'alert' ? 'alert' : 'traffic';
   // Any change of what is being looked at starts again from the newest page.
   const change = (patch) => setFilters((old) => ({ ...old, page: null, previous: [], ...(typeof patch === 'function' ? patch(old) : patch) }));
-  const setColumn = (field, filter) => change((old) => {
-    const next = { ...old.columns };
-    if (filter) next[field] = filter; else delete next[field];
-    return { columns: next };
-  });
-  const setServices = (next) => change((old) => ({ services: typeof next === 'function' ? next(old.services) : next }));
+  const report = useToast();
+  // Filters are edited as one object; the shown services travel separately in the query.
+  const active = services === null ? columns : { ...columns, service: { op: 'in', value: services } };
+  const setActive = (next) => {
+    const { service, ...rest } = next;
+    if (JSON.stringify(rest).length > 8000) return report('Too many filters. Remove some first.', true);
+    change({ columns: rest, services: service ? service.value : null });
+  };
   const selection = services === null ? null : services.join(',');
   const scope = JSON.stringify([period, selection, kind, columns, customInterval]);
   const long = !customInterval && ['week', 'month'].includes(period);
@@ -150,38 +172,44 @@ export default function Monitoring({ state, audit = false, view = null, serviceF
   const download = new URLSearchParams({ ...(data?.period ?? customInterval ?? logPeriod(period)), kind, columns: JSON.stringify(columns),
     ...(selection === null ? {} : { services: selection }) });
 
-  const fields = kindFields[type]
-    .filter((field) => !['generation', 'role', 'details'].includes(field) || present.includes(field) || columns[field])
-    .map((field) => ({ field, label: fieldLabels[field], choices: !choiceColumns.includes(field) ? null
-      : field === 'action' ? ['', 'Detection only', 'IP ban issued', 'Request blocked'] : options[field] ?? [] }));
   const statuses = (test) => (options.status ?? []).filter((value) => value && test(Number(value)));
+  const withServices = !audit || serviceFilter;
+  const describe = (field, values) => ({ field, label: fieldLabels[field], icon: fieldIcons[field], text: textFields.includes(field),
+    values: values.map(([value, count]) => ({ value, count })) });
+  const suggestions = (field) => {
+    const seen = seenValues(data?.events ?? [], field);
+    const fixed = !choiceColumns.includes(field) ? null : field === 'action' ? ['', 'Detection only', 'IP ban issued', 'Request blocked'] : options[field] ?? [];
+    return fixed ? fixed.map((value) => [value, undefined]) : [...seen].sort((a, b) => b[1] - a[1]);
+  };
+  const serviceField = { ...describe('service', [...names.keys()].map((id) => [id, undefined])), format: (id) => names.get(id) ?? 'Previous route' };
+  const fields = [...kindFields[type]
+    .filter((field) => !['generation', 'role', 'details'].includes(field) || present.includes(field) || columns[field])
+    .map((field) => describe(field, suggestions(field))),
+    ...(withServices ? [serviceField] : [])];
   const quick = type === 'traffic' ? [
     ['Errors', 'status', statuses((s) => s >= 400)], ['4xx', 'status', statuses((s) => s >= 400 && s < 500)],
     ['5xx', 'status', statuses((s) => s >= 500)], ['Suspicious', 'suspicious', ['Suspicious']],
   ] : type === 'alert' ? [['IP bans', 'action', ['IP ban issued']], ['Blocked', 'action', ['Request blocked']]]
     : [['Warnings', 'severity', ['warning']], ['Failed', 'status', statuses((s) => s >= 400)]];
   const same = (field, values) => columns[field]?.op === 'in' && values.length > 0 && columns[field].value.join() === values.join();
-  const toggle = (field, values) => setColumn(field, same(field, values) ? null : { op: 'in', value: values });
+  const toggle = (field, values) => {
+    const next = { ...active };
+    if (same(field, values)) delete next[field]; else next[field] = { op: 'in', value: values };
+    setActive(next);
+  };
   const quickActive = quick.filter(([, field, values]) => same(field, values)).map(([, field]) => field);
 
-  // Clicking a value keeps only it; the drawer can also hide it.
-  const filterValue = (field, value, mode = 'only') => {
-    if (mode === 'only') return setColumn(field, { op: 'equals', value });
-    const choices = fields.find((f) => f.field === field)?.choices;
-    if (!choices) return setColumn(field, { op: 'excludes', value });
-    const current = columns[field]?.op === 'in' ? columns[field].value : choices;
-    setColumn(field, { op: 'in', value: current.filter((v) => v !== value) });
+  const filterValue = (field, value, mode = 'only') => setActive((mode === 'only' ? showOnly : hide)(active, field, value));
+  const showResponses = (service, key) => {
+    const [low, high] = key === 'success' ? [0, 400] : key === 'clientErrors' ? [400, 500] : [500, 600];
+    setActive({ ...showOnly(active, 'service', service), status: { op: 'in', value: statuses((s) => s >= low && s < high) } });
   };
-  const filterService = (id, mode = 'only') => setServices((old) => mode === 'only' ? [id] : [...(old ?? names.keys())].filter((v) => v !== id));
   const search = (text) => {
-    if (/^\d{3}$/.test(text)) setColumn('status', { op: 'equals', value: text });
-    else if (/^(\d{1,3}\.){3}\d{1,3}$/.test(text) || /^[0-9a-f]*:[0-9a-f:]+$/i.test(text)) setColumn('source', { op: 'equals', value: text });
-    else if (type === 'audit' && !text.includes('/')) setColumn('event', { op: 'contains', value: text });
-    else setColumn('url', { op: 'contains', value: text });
+    if (/^\d{3}$/.test(text)) filterValue('status', text);
+    else if (/^(\d{1,3}\.){3}\d{1,3}$/.test(text) || /^[0-9a-f]*:[0-9a-f:]+$/i.test(text)) filterValue('source', text);
+    else setActive({ ...active, [type === 'audit' && !text.includes('/') ? 'event' : 'url']: { op: 'contains', value: text } });
   };
   const hasFilters = services !== null || Object.keys(columns).length > 0 || Boolean(customInterval);
-  const chipColumns = Object.fromEntries(Object.entries(columns).filter(([field]) => !quickActive.includes(field)));
-  const withServices = !audit || serviceFilter;
 
   const failures = totals ? totals.clientErrors + totals.serverErrors : 0;
   const stats = [
@@ -191,14 +219,15 @@ export default function Monitoring({ state, audit = false, view = null, serviceF
     ['Server errors', totals ? number(totals.serverErrors) : '—', totals ? `${percent(totals.serverErrors, totals.requests)} of responses` : '', quick[2]],
   ];
 
-  return <section className="monitoring logs-dashboard" aria-label={audit ? 'Audit logs' : kind === 'alert' ? 'Alerts' : 'Traffic logs'}>
+  return <ValueMenu fields={fields} filters={active} onChange={setActive}>
+  <section className="monitoring logs-dashboard" aria-label={audit ? 'Audit logs' : kind === 'alert' ? 'Alerts' : 'Traffic logs'}>
     <ProgressBar active={(stale || !data) && !error} label={`Loading ${periodLabel.toLowerCase()}…`} />
     <div className="filter-bar">
       <div className="filter-row">
         <PeriodPicker label="Log period" periods={logPeriods} value={period} custom={Boolean(customInterval)} onChange={(value) => change({ custom: null, period: value })} />
-        {withServices && <ServicePicker names={names} services={services} onChange={setServices} />}
+        {withServices && <ServicePicker field={serviceField} filters={active} onChange={setActive} />}
         <SearchBox placeholder={type === 'audit' ? 'Search event, URL or IP' : 'Search URL, IP or status'} onSearch={search} />
-        <FilterMenu fields={fields} filters={columns} onChange={setColumn} />
+        <FilterMenu fields={fields} filters={active} onChange={setActive} />
         <Tooltip label="Download all matching events">
           <Button className="secondary logs-download" component="a" aria-label="Download all" href={data?.edgeAvailable ? `/api/logs/download?${download}` : undefined} download
             aria-disabled={!data?.edgeAvailable} disabled={!data?.edgeAvailable}><Download size={15} /><span>Download</span></Button>
@@ -209,16 +238,14 @@ export default function Monitoring({ state, audit = false, view = null, serviceF
           {quick.map(([label, field, values]) => <button key={label} type="button" aria-pressed={same(field, values)}
             disabled={!values.length && !same(field, values)} onClick={() => toggle(field, values)}>{label}</button>)}
         </div>
-        {services !== null && <Chip label="Services" onRemove={() => setServices(null)}>
-          {services.length === 0 ? 'No services' : services.length <= 2 ? `Service: ${services.map((id) => names.get(id)).join(', ')}` : `${services.length} of ${names.size} services`}
-        </Chip>}
         {customInterval && <Chip label="Time interval" onRemove={() => change({ custom: null })}>{formatDateTime(customInterval.from)} – {formatDateTime(customInterval.to)}</Chip>}
-        <FilterChips fields={fields} filters={chipColumns} onChange={setColumn} />
+        <FilterChips fields={fields} filters={active} onChange={setActive} skip={quickActive} />
         {hasFilters && <button type="button" className="clear-filters" onClick={() => change({ columns: {}, services: null, custom: null })}>Clear all</button>}
       </div>
     </div>
     <LoadError error={error} onRetry={resource.reload} busy={resource.fetching} />
     {data && !stale && !data.edgeAvailable && <Alert color="yellow">Edge logs unavailable. Showing available records; complete download is unavailable.</Alert>}
+    {data && !stale && data.partial && <Alert color="yellow">The edge is still updating, so totals and charts include hidden values for now.</Alert>}
     {type === 'traffic' && <>
       <Paper withBorder className={`panel overview${stale ? ' is-stale' : ''}`}>
         <div className="stats">
@@ -240,14 +267,14 @@ export default function Monitoring({ state, audit = false, view = null, serviceF
       </Paper>
       <Paper withBorder className={`panel${stale ? ' is-stale' : ''}`}>
         <div className="panel-head"><h2>Services</h2><span className="muted">{periodLabel} · small percentages are each service’s share of that column</span></div>
-        <ServiceTable breakdown={summary?.serviceBreakdown} names={names} onSelect={filterService} />
+        <ServiceTable breakdown={summary?.serviceBreakdown} names={names} onResponses={showResponses} />
       </Paper>
     </>}
     <Paper withBorder className="panel events-panel">
       <div className="panel-head"><h2>{audit ? 'Audit events' : kind === 'alert' ? 'Alerts' : 'Requests'}</h2>
         <span className="muted">{data ? `${number(data.events.length)} of ${number(data.summary.totals.count)} matching events` : error ? '' : 'Loading events…'}</span></div>
       <div className={stale ? 'is-stale' : undefined}>
-        <EventList events={data?.events} kind={type} names={names} onOpen={setSelected} onFilter={filterValue} onService={withServices ? filterService : null} skeleton={skeleton}
+        <EventList events={data?.events} kind={type} names={names} onOpen={setSelected} skeleton={skeleton}
           empty={data?.events.length === 0 ? `No matching ${audit ? 'audit events' : kind === 'alert' ? 'alerts' : 'traffic logs'}.` : null} />
       </div>
       <div className="pagination" aria-label="Event pages">
@@ -258,6 +285,7 @@ export default function Monitoring({ state, audit = false, view = null, serviceF
         <Tooltip label="Older events"><Button className="secondary page-button" aria-label="Older events" disabled={!data?.next} onClick={() => { if (!stale) setFilters((old) => ({ ...old, previous: [...old.previous, old.page], page: { cursor: data.next, bounds: data.period } })); }}><ChevronRight size={18} /></Button></Tooltip>
       </div>
     </Paper>
-    {selected && <EventDetail event={selected} kind={type} audit={audit} names={names} onClose={() => setSelected(null)} onFilter={filterValue} onService={withServices ? filterService : null} />}
-  </section>;
+    {selected && <EventDetail event={selected} kind={type} audit={audit} names={names} onClose={() => setSelected(null)} onFilter={filterValue} services={withServices} />}
+  </section>
+  </ValueMenu>;
 }

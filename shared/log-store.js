@@ -8,7 +8,14 @@ import { advanceRollup, dimensions, hourlyCells, presence, rollupReady, suspicio
 
 export const LOG_DAYS = 30, LOG_BYTES = 128 * 1024 * 1024;
 const PENDING_EVENTS = 4096, HOUR = 3600000, HOURLY_PERIOD = 48 * HOUR;
+// Host and path are read from the request URL; audit entries may hold only a path.
+const requestURL = "COALESCE(json_extract(data,'$.url'),'')";
+const afterScheme = `substr(${requestURL},instr(${requestURL},'://')+3)`;
+const hostColumn = `CASE WHEN instr(${requestURL},'://')=0 THEN '' WHEN instr(${afterScheme},'/')>0 THEN substr(${afterScheme},1,instr(${afterScheme},'/')-1) ELSE ${afterScheme} END`;
+const pathQuery = `CASE WHEN instr(${requestURL},'://')=0 THEN ${requestURL} WHEN instr(${afterScheme},'/')>0 THEN substr(${afterScheme},instr(${afterScheme},'/')) ELSE '/' END`;
+const pathColumn = `CASE WHEN instr(${pathQuery},'?')>0 THEN substr(${pathQuery},1,instr(${pathQuery},'?')-1) ELSE ${pathQuery} END`;
 const filterColumns = {
+  host: hostColumn, path: pathColumn,
   time: 'time', service: 'service', event: "json_extract(data,'$.event')",
   action: "json_extract(data,'$.action')",
   source: "json_extract(data,'$.source')", url: "json_extract(data,'$.url')",
@@ -22,23 +29,38 @@ const rawColumns = { ...filterColumns,
 // The filter columns that hourly counts can answer; they are stored under the same names.
 const rollupColumns = Object.fromEntries([...Object.keys(filterColumns), 'uptimeKumaShown', 'cs2RendererShown']
   .filter((key) => Object.hasOwn(dimensions, key)).map((key) => [key, key]));
+// A `!field` entry hides values and combines with the `field` entry that keeps them.
+const column = (key) => key.replace(/^!/, '');
+const texts = (value, limit) => Array.isArray(value) && value.length <= limit && value.every((v) => typeof v === 'string' && v.length <= 500);
+function validFilter(key, f) {
+  if (!Object.hasOwn(filterColumns, column(key)) || !f) return false;
+  if (key.startsWith('!')) return f.op === 'not' && texts(f.value, 512) && (f.contains === undefined || texts(f.contains, 32));
+  if (f.op === 'in') return texts(f.value, 512);
+  return ['contains', 'equals', 'excludes', 'empty', 'present'].includes(f.op) && typeof f.value === 'string' && f.value.length <= 500;
+}
 export function columnFilters(value = '{}') {
   try {
     if (value.length > 8192) throw Error();
     const filters = JSON.parse(value);
     if (!filters || typeof filters !== 'object' || Array.isArray(filters) ||
-        Object.entries(filters).some(([key, f]) => !Object.hasOwn(filterColumns, key) || !f ||
-          !['contains', 'equals', 'excludes', 'empty', 'present', 'in'].includes(f.op) ||
-          (f.op === 'in' ? !Array.isArray(f.value) || f.value.length > 512 || f.value.some((v) => typeof v !== 'string' || v.length > 500)
-            : typeof f.value !== 'string' || f.value.length > 500))) throw Error();
+        Object.entries(filters).some(([key, f]) => !validFilter(key, f))) throw Error();
     return filters;
   } catch { throw new Problem(400, 'Invalid column filter'); }
 }
 function columnWhere(filters, columns = filterColumns) {
   const clauses = [], values = [];
-  for (const [key, { op, value }] of Object.entries(columnFilters(JSON.stringify(filters)))) {
-    const expression = `COALESCE(CAST(${columns[key]} AS TEXT),'')`;
-    if (op === 'in') {
+  for (const [key, { op, value, contains = [] }] of Object.entries(columnFilters(JSON.stringify(filters)))) {
+    const expression = `COALESCE(CAST(${columns[column(key)]} AS TEXT),'')`;
+    if (op === 'not') {
+      if (value.length) {
+        clauses.push(`${expression} COLLATE NOCASE NOT IN (SELECT value FROM json_each(?))`);
+        values.push(JSON.stringify(value));
+      }
+      for (const part of contains) {
+        clauses.push(`instr(lower(${expression}),lower(?))=0`);
+        values.push(part);
+      }
+    } else if (op === 'in') {
       clauses.push(`${expression} IN (SELECT value FROM json_each(?))`);
       values.push(JSON.stringify(value));
     } else if (op === 'empty' || op === 'present') clauses.push(`${expression}${op === 'empty' ? '=' : '!='}''`);
@@ -189,7 +211,7 @@ export class LogStore {
     if (hourly && (Math.ceil(end / HOUR) * HOUR - start) % step === HOUR) start += HOUR;
     const since = hourly ? new Date(start).toISOString() : from;
     const value = this.snapshot(() => {
-      const rolled = hourly && !source && Object.keys(columns).every((name) => Object.hasOwn(rollupColumns, name)) && rollupReady(this.db);
+      const rolled = hourly && !source && Object.keys(columns).every((name) => Object.hasOwn(rollupColumns, name.replace(/^!/, ''))) && rollupReady(this.db);
       const cells = rolled ? hourlyCells(since, to) : null;
       const column = rolled ? rollupColumns : rawColumns, n = rolled ? 'n' : '1';
       const status = `CAST(NULLIF(${column.status},'') AS INTEGER)`;
@@ -288,7 +310,7 @@ export class LogStore {
           return { id: `${d.source}:${d.securityEngine}:${d.securityReason}`, ip: d.source, action: d.securityAction, engine: d.securityEngine,
             method: d.method,
             reason: d.securityReason || 'CrowdSec match', rule: d.securityReason || 'CrowdSec match',
-            host, path: d.url ?? '', requests: row.requests, time: row.time };
+            host, service: d.service, path: d.url ?? '', requests: row.requests, time: row.time };
         });
       return { counts, buckets, decisions, services: [...targets.values()] };
     });

@@ -3,6 +3,8 @@ import React, { useId, useRef, useState } from 'react';
 import { ChevronDown, ChevronUp } from 'lucide-react';
 import { logSelection, logSelectionIndices } from './log-period.js';
 import { formatDateTime, number, percent } from './format.js';
+import { Value } from './values.jsx';
+import { Filter } from 'lucide-react';
 
 const WIDTH = 1000, LEFT = 44, RIGHT = 992, TOP = 10, MID = 122, ERRORS_TOP = 146, BOTTOM = 196, HEIGHT = 218;
 const compact = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 });
@@ -125,7 +127,7 @@ const columns = [
 ];
 
 /** One row per service: volume, trend, health, and its share of each kind of response. */
-export function ServiceTable({ breakdown = [], names, onSelect }) {
+export function ServiceTable({ breakdown = [], names, onResponses }) {
   const [sort, setSort] = useState('requests'), [all, setAll] = useState(false);
   const rows = breakdown.map((item) => {
     const requests = item.success + item.clientErrors + item.serverErrors;
@@ -136,11 +138,16 @@ export function ServiceTable({ breakdown = [], names, onSelect }) {
   const top = Math.max(1, ...rows.map((r) => r.requests));
   rows.sort((a, b) => sort === 'name' ? a.name.localeCompare(b.name) : sort === 'successRate' ? a.successRate - b.successRate : b[sort] - a[sort]);
   const shown = all ? rows : rows.slice(0, 10);
-  const share = (row, key, tone) => (
-    <span className={`share${row[key] && tone ? ` tone-${tone}` : ''}`} title={`${percent(row[key], totals[key])} of all ${key === 'success' ? 'successful' : key === 'clientErrors' ? 'client error' : 'server error'} responses`}>
-      <b>{number(row[key])}</b><small>{percent(row[key], totals[key])}</small>
-    </span>
-  );
+  const share = (row, key, tone) => {
+    const what = key === 'success' ? 'successful' : key === 'clientErrors' ? 'client error' : 'server error';
+    const body = <><b>{number(row[key])}</b><small>{percent(row[key], totals[key])}</small></>;
+    const className = `share${row[key] && tone ? ` tone-${tone}` : ''}`;
+    const title = `${percent(row[key], totals[key])} of all ${what} responses`;
+    return !row[key] ? <span className={className} title={title}>{body}</span> : (
+      <Value className={className} title={title} value="" heading={row.name} label={`${number(row[key])} ${what}`} copy={String(row[key])}
+        actions={[{ label: 'Show these requests', icon: Filter, onClick: () => onResponses(row.service, key) }]}>{body}</Value>
+    );
+  };
   if (!rows.length) return <p className="event-empty">No responses in this period.</p>;
   return (
     <div className="services" role="table" aria-label="Responses by service">
@@ -153,7 +160,7 @@ export function ServiceTable({ breakdown = [], names, onSelect }) {
       </div>
       {shown.map((row) => (
         <div className="services-row" role="row" key={row.service}>
-          <span role="cell" className="services-name"><button type="button" className="value" title={`Show only ${row.name}`} onClick={() => onSelect(row.service)}>{row.name}</button></span>
+          <span role="cell" className="services-name"><Value field="service" value={row.service} label={row.name} /></span>
           <span role="cell" className="services-requests"><b>{number(row.requests)}</b><i className="volume"><i style={{ width: `${row.requests / top * 100}%` }} /></i></span>
           <span role="cell" className="services-activity"><Sparkline series={row.series} label={`${row.name} activity over the period`} /></span>
           <span role="cell" className={`services-rate tone-${row.successRate < .9 ? (row.serverErrors / row.requests > .05 ? 'bad' : 'warn') : 'none'}`}>{percent(row.success, row.requests)}<small> ok</small></span>

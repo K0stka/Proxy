@@ -1,19 +1,19 @@
 import React from 'react';
 import { ActionIcon, Switch, Tooltip, UnstyledButton } from '@mantine/core';
 import {
-  ArrowRight, Cable, ChevronRight, CircleAlert, CircleCheck, CornerUpRight, ExternalLink,
+  Activity, ArrowRight, BellOff, Cable, ChevronRight, CircleAlert, CircleCheck, CornerUpRight, ExternalLink,
   FolderOpen, Globe, Pencil, Plus, Radio, SearchX, Trash2, Waypoints,
 } from 'lucide-react';
 import { Button } from './controls.jsx';
 import { useRemembered } from './resource.js';
 import { EmptyState, ListSearch, RowMenu, Segments, Status } from './list.jsx';
-import { attention, destination, destinationLabel, isWebsite, kindName, listener, routeStatus } from './routes.js';
+import { attention, destination, destinationLabel, isProbed, isWebsite, kindName, listener, routeStatus } from './routes.js';
 
 const icons = { http: Globe, static: FolderOpen, redirect: CornerUpRight, tcp: Cable, udp: Radio };
 const types = [['all', 'All'], ['http', 'Services'], ['static', 'Static'], ['redirect', 'Redirects'], ['tcp', 'TCP'], ['udp', 'UDP']];
 
 /** One glance: how much is published and whether anything is wrong. */
-function Health({ routes, problems, edgeReady, onEdit, setPage }) {
+function Health({ routes, problems, edgeReady, onEdit, onCheck, setPage }) {
   const published = routes.filter((r) => r.published).length;
   const tone = !edgeReady || problems.some((p) => p.tone === 'bad') ? 'bad' : problems.length ? 'warn' : 'ok';
   const Icon = tone === 'ok' ? CircleCheck : CircleAlert;
@@ -35,6 +35,11 @@ function Health({ routes, problems, edgeReady, onEdit, setPage }) {
               <UnstyledButton className={item.tone} onClick={() => (item.route ? onEdit(item.route) : setPage(item.page))}>
                 <strong>{item.title}</strong><span>{item.detail}</span><ChevronRight size={15} />
               </UnstyledButton>
+              {item.unreachable && (
+                <Button className="secondary small" aria-label={`Don't check ${item.title}`} onClick={() => onCheck(item.route, false)}>
+                  <BellOff size={14} />Don’t check this route
+                </Button>
+              )}
             </li>
           ))}
         </ul>
@@ -43,7 +48,7 @@ function Health({ routes, problems, edgeReady, onEdit, setPage }) {
   );
 }
 
-export default function RoutesPage({ state, routes, pending, edgeReady, onCreate, onEdit, onToggle, onDelete, setPage }) {
+export default function RoutesPage({ state, routes, pending, edgeReady, onCreate, onEdit, onToggle, onDelete, onCheck, setPage }) {
   const [type, setType] = useRemembered('routes:filter', 'all'),
     [only, setOnly] = useRemembered('routes:only', null),
     [search, setSearch] = useRemembered('routes:search', '');
@@ -54,7 +59,7 @@ export default function RoutesPage({ state, routes, pending, edgeReady, onCreate
         A route connects a public address to a service, folder or another URL.
       </EmptyState>
     );
-  const context = { edge: state.edge, domains: state.domains };
+  const context = { edge: state.edge, domains: state.domains, unchecked: state.unchecked };
   const problems = attention(routes, context);
   const rows = routes.map((route) => ({ route, status: routeStatus(route, context), target: destinationLabel(route, state.discovery) }));
   const flags = { problems: (row) => ['bad', 'warn'].includes(row.status.tone), disabled: (row) => !row.route.published };
@@ -65,7 +70,7 @@ export default function RoutesPage({ state, routes, pending, edgeReady, onCreate
   const reset = () => { setType('all'); setOnly(null); setSearch(''); };
   return (
     <>
-      <Health routes={routes} problems={problems} edgeReady={edgeReady} onEdit={onEdit} setPage={setPage} />
+      <Health routes={routes} problems={problems} edgeReady={edgeReady} onEdit={onEdit} onCheck={onCheck} setPage={setPage} />
       <div className="toolbar">
         <ListSearch label="Search routes" value={search} onChange={setSearch} />
         <Segments label="Route type" value={type} onChange={setType}
@@ -120,6 +125,9 @@ export default function RoutesPage({ state, routes, pending, edgeReady, onCreate
                   </span>
                   <RowMenu label={`Actions for ${route.name}`} items={[
                     { label: 'Edit', icon: Pencil, onClick: () => onEdit(route) },
+                    ...(!isProbed(route) ? [] : [state.unchecked?.includes(route.id)
+                      ? { label: 'Check availability', icon: Activity, onClick: () => onCheck(route, true) }
+                      : { label: 'Don’t check this route', icon: BellOff, onClick: () => onCheck(route, false) }]),
                     { label: 'Delete', icon: Trash2, danger: true, disabled: busy || (route.published && !edgeReady), onClick: () => onDelete(route) },
                   ]} />
                 </div>

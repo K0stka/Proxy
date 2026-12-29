@@ -144,6 +144,9 @@ export function freshRoute(state) {
   };
 }
 
+/** The edge opens a connection to these; other kinds have nothing to probe. */
+export const isProbed = (route) => ['http', 'tcp'].includes(route.kind);
+
 const DAY = 86400000;
 /** The configured domain that serves this hostname: the longest match wins. */
 export const domainFor = (hostname, domains) => domains
@@ -174,10 +177,11 @@ export function domainStatus(domain, now = Date.now()) {
  * What the owner needs to know about one route. `problem` marks the states that need attention;
  * a backend is only called online when the edge actually probed it.
  */
-export function routeStatus(route, { edge, domains }, now = Date.now()) {
+export function routeStatus(route, { edge, domains, unchecked }, now = Date.now()) {
   if (!route.published) return { tone: 'off', label: 'Disabled' };
   if (edge.available !== true) return { tone: 'warn', label: 'Unknown' };
-  if (edge.health?.backends?.[route.id] === false)
+  const checked = !unchecked?.includes(route.id);
+  if (checked && edge.health?.backends?.[route.id] === false)
     return { tone: 'bad', label: 'Unreachable', problem: `${destination(route)} is not accepting connections` };
   const name = isWebsite(route) ? domainFor(route.hostname, domains)?.name : route.streamTLS ? route.tlsDomain : null;
   const domain = name && domains.find((d) => d.name === name);
@@ -186,15 +190,16 @@ export function routeStatus(route, { edge, domains }, now = Date.now()) {
     // A valid certificate can still be serving traffic while its domain has something to report.
     if (certificate.tone === 'bad' || !domain.ready) return { tone: 'bad', label: 'No certificate' };
   }
+  if (!checked && isProbed(route)) return { tone: 'neutral', label: 'Not checked' };
   return edge.health?.backends?.[route.id] ? { tone: 'ok', label: 'Online' } : { tone: 'ok', label: 'Enabled' };
 }
 
 /** Everything that is currently wrong, for the Routes summary. */
-export function attention(routes, { edge, domains }, now = Date.now()) {
+export function attention(routes, { edge, domains, unchecked }, now = Date.now()) {
   const items = [];
   for (const route of routes) {
-    const status = routeStatus(route, { edge, domains }, now);
-    if (status.problem) items.push({ key: route.id, tone: status.tone, title: route.name, detail: status.problem, route });
+    const status = routeStatus(route, { edge, domains, unchecked }, now);
+    if (status.problem) items.push({ key: route.id, tone: status.tone, title: route.name, detail: status.problem, route, unreachable: status.label === 'Unreachable' });
   }
   for (const domain of domains) {
     const status = domainStatus(domain, now);

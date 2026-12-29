@@ -5,6 +5,7 @@ import { Button } from './controls.jsx';
 import { EmptyState, RowMenu, Status } from './list.jsx';
 import { formatDateTime as when } from './date-time.js';
 import { daysLeft, domainStatus, routesOnDomain } from './routes.js';
+import UsedBy from './used-by.jsx';
 
 export default function DomainsPage({ domains, routes, working, onAdd, onEdit, onCheck, onDelete, onEditRoute }) {
   if (!domains.length)
@@ -34,10 +35,8 @@ export default function DomainsPage({ domains, routes, working, onAdd, onEdit, o
             </div>
             <div className="cell-fact" data-label="Last check">{when(d.lastCheck)}</div>
             <div className="cell-routes" data-label="Routes">
-              {used.map((route) => (
-                <UnstyledButton key={route.id} className="route-link" onClick={() => onEditRoute(route)}>{route.name}</UnstyledButton>
-              ))}
-              {!used.length && <span className="muted">None</span>}
+              <UsedBy empty={<span className="muted">None</span>}
+                items={used.map((route) => ({ key: route.id, label: route.name, onClick: () => onEditRoute(route) }))} />
             </div>
             <div className="cell-actions">
               <Button className="secondary small" loading={working[`check:${d.name}`]}

@@ -1,5 +1,6 @@
 import React from 'react';
-import { Alert, UnstyledButton } from '@mantine/core';
+import { Alert } from '@mantine/core';
+import UsedBy from './used-by.jsx';
 import { Plus, SearchX, Server } from 'lucide-react';
 import { Button } from './controls.jsx';
 import { useRemembered } from './resource.js';
@@ -52,13 +53,10 @@ export default function ServicesPage({ discovery, routes, onEdit, onConnect }) {
                 <div className="cell-name"><strong>{service.name}</strong></div>
                 <code className="cell-port">{portLabel(port)}</code>
                 <div className="cell-routes">
-                  {proxies.map((route) => (
-                    <UnstyledButton key={route.id} className="route-link" onClick={() => onEdit(route)}
-                      aria-label={`Edit proxy for ${service.name} ${portLabel(port)}: ${route.name}`}>
-                      {listener(route, true)}
-                      {!route.published && <small>disabled</small>}
-                    </UnstyledButton>
-                  ))}
+                  <UsedBy limit={3} items={proxies.map((route) => ({
+                    key: route.id, label: listener(route, true), note: route.published ? null : 'disabled', onClick: () => onEdit(route),
+                    ariaLabel: `Edit proxy for ${service.name} ${portLabel(port)}: ${route.name}`,
+                  }))} />
                   {!proxies.length && (
                     <Button className="secondary small" disabled={service.state !== 'running'}
                       aria-label={`Create proxy for ${service.name} ${portLabel(port)}`} onClick={() => onConnect(service, port)}>

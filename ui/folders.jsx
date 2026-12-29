@@ -7,6 +7,7 @@ import { useToast } from './toasts.jsx';
 import { ConfirmDialog } from './dialog.jsx';
 import { EmptyState, RowMenu } from './list.jsx';
 import { ListSkeleton, LoadError } from './status.jsx';
+import UsedBy from './used-by.jsx';
 export default function Folders({ resource, routes, onAdd, onEdit, onEditRoute, onSaved }) {
   const [removing, setRemoving] = useState(null);
   const catalog = resource.data ?? { folders: [] };
@@ -67,10 +68,8 @@ export default function Folders({ resource, routes, onAdd, onEdit, onEditRoute, 
                   {exclude.length > 0 && <small>Hides <code>{exclude.join(', ')}</code></small>}
                 </div>
                 <div className="cell-routes" data-label="Used by">
-                  {used.map((route) => (
-                    <UnstyledButton key={route.id} className="route-link" onClick={() => onEditRoute(route)}>{route.name}</UnstyledButton>
-                  ))}
-                  {!used.length && <span className="muted">No route</span>}
+                  <UsedBy empty={<span className="muted">No route</span>}
+                    items={used.map((route) => ({ key: route.id, label: route.name, onClick: () => onEditRoute(route) }))} />
                 </div>
                 <div className="cell-actions">
                   {git && (

@@ -38,3 +38,10 @@ test('routes belong to the longest matching domain', () => {
   assert.deepEqual(routesOnDomain([route, deeper], nested[0], nested), [route]);
   assert.deepEqual(routesOnDomain([route, deeper], nested[1], nested), [deeper]);
 });
+
+test('a route excluded from availability checks is neutral but still reports certificate problems', () => {
+  const context = { edge: edge({ a: false }), domains, unchecked: ['a'] };
+  assert.deepEqual(routeStatus(route, context, now), { tone: 'neutral', label: 'Not checked' });
+  assert.deepEqual(attention([route], context, now), []);
+  assert.equal(routeStatus(route, { ...context, domains: [{ ...domains[0], ready: false }] }, now).label, 'No certificate');
+});

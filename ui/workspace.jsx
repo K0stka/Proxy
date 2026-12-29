@@ -260,6 +260,11 @@ export default function Workspace({ onLogout, ready = true }) {
             {page === 'Routes' && (
               <RoutesPage state={state} routes={routes} pending={pending} edgeReady={edgeReady} setPage={setPage}
                 onCreate={createRoute} onEdit={editRoute} onDelete={setConfirmation}
+                onCheck={(route, check) => perform(`availability:${route.id}`, async () => {
+                  await api(`/routes/${route.id}/check`, { method: 'PUT', body: { check } });
+                  mutate('state', (old) => ({ ...old, unchecked: [...(old.unchecked ?? []).filter((id) => id !== route.id), ...(check ? [] : [route.id])] }));
+                  report(check ? `Checking ${route.name} again` : `${route.name} is no longer checked. Turn it back on from its ⋯ menu.`);
+                })}
                 onToggle={(route) => action(route, route.published ? 'disable' : 'publish')} />
             )}
             {page === 'Services' && (

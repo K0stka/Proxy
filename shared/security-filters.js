@@ -7,6 +7,10 @@ export function decisionFilterValue(decision, field, preview) {
   switch (field) {
     case 'source': return decision.ip;
     case 'threat': return `${decision.reason} ${decision.host}`;
+    case 'rule': return decision.reason ?? '';
+    case 'name': return decision.name ?? decision.reason ?? '';
+    case 'service': return decision.service ?? '';
+    case 'host': return decision.host ?? '';
     case 'engine': return decision.engine;
     case 'action': return decisionAction(decision);
     case 'requests': return String(decision.requests);
@@ -16,8 +20,10 @@ export function decisionFilterValue(decision, field, preview) {
 }
 
 export function filterDecisions(decisions, filters, preview) {
-  return decisions.filter((decision) => Object.entries(filters).every(([field, { op, value }]) => {
-    const actual = decisionFilterValue(decision, field, preview);
+  return decisions.filter((decision) => Object.entries(filters).every(([key, { op, value, contains = [] }]) => {
+    const actual = decisionFilterValue(decision, key.replace(/^!/, ''), preview);
+    if (op === 'not') return !value.some((v) => v.toLowerCase() === actual.toLowerCase())
+      && !contains.some((part) => actual.toLowerCase().includes(part.toLowerCase()));
     if (op === 'in') return value.includes(actual);
     if (op === 'empty') return !actual || actual === '—';
     if (op === 'present') return !!actual && actual !== '—';

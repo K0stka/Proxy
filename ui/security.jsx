@@ -1,6 +1,9 @@
 import React, { useState } from 'react';
 import { Alert, Group, Paper, Select, Stack, Switch, Tooltip } from '@mantine/core';
-import { ShieldCheck, ShieldOff, RefreshCw, Plus, Trash2, ArrowUpRight, ChevronRight } from 'lucide-react';
+import {
+  ShieldCheck, ShieldOff, RefreshCw, Plus, Trash2, ArrowUpRight, ChevronRight, Bug, Cpu, Gavel, Globe, Hash, Monitor, Server, Clock,
+} from 'lucide-react';
+import { Value, ValueMenu } from './values.jsx';
 import { Button } from './controls.jsx';
 import Modal from './dialog.jsx';
 import Help from './help.jsx';
@@ -55,7 +58,9 @@ function explainDecision(decision) {
 }
 
 const engines = [['WAF', 'WAF rules'], ['Behavior', 'Behavioral detection'], ['Reputation', 'IP reputation'], ['Availability', 'Engine unavailable']];
-const decisionFields = [['source', 'Source'], ['threat', 'Threat / service'], ['engine', 'Source of decision'], ['action', 'Action'], ['requests', 'Blocked requests'], ['expires', 'Expires']];
+const decisionFields = [['source', 'Source', Monitor], ['name', 'Threat', Bug], ['host', 'Host', Globe], ['service', 'Service', Server],
+  ['engine', 'Detected by', Cpu], ['action', 'Action', Gavel], ['requests', 'Blocked requests', Hash], ['expires', 'Expires', Clock],
+  ['threat', 'Threat or host', Bug]];
 const tone = (decision) => (decision.banned ? 'bad' : decision.action === 'Blocked' ? 'warn' : decision.action === 'Allowed' ? 'ok' : 'none');
 
 function BlockedChart({ buckets, from, to }) {
@@ -124,58 +129,81 @@ function SourceDrawer({ source, allowed, busy, onClose, onAllow, onRelease }) {
   );
 }
 
-function Sources({ decisions, filters, setFilters, query, setQuery, onOpen }) {
-  const setFilter = (field, filter) => setFilters((old) => {
-    const next = { ...old };
-    if (filter) next[field] = filter; else delete next[field];
-    return next;
-  });
-  const fields = decisionFields.map(([field, label]) => ({ field, label,
-    choices: ['engine', 'action'].includes(field) ? [...new Set(decisions.map((d) => decisionFilterValue(d, field)).filter(Boolean))] : null }));
+function Sources({ decisions, names, filters, setFilters, query, setQuery, onOpen }) {
+  const rows = decisions.map((d) => ({ ...d, name: threatName(d.reason, d.engine) }));
+  const fields = decisionFields.filter(([field]) => (field !== 'threat' || filters.threat) && (field !== 'service' || rows.some((d) => d.service)))
+    .map(([field, label, icon]) => {
+      const counts = new Map();
+      for (const d of rows) {
+        const value = decisionFilterValue(d, field);
+        if (value) counts.set(value, (counts.get(value) ?? 0) + 1);
+      }
+      return { field, label, icon, text: ['source', 'name', 'host', 'threat'].includes(field),
+        format: field === 'service' ? (id) => names.get(id) ?? 'Previous route' : undefined,
+        values: field === 'threat' ? [] : [...counts].sort((a, b) => b[1] - a[1]).map(([value, count]) => ({ value, count })) };
+    });
   const quick = [['Banned', 'action', 'IP ban active'], ['Blocked', 'action', 'Request blocked'], ['Detection only', 'action', 'Detection only']];
   const same = (field, value) => filters[field]?.op === 'in' && filters[field].value.join() === value;
+  const toggle = (field, value) => setFilters((old) => {
+    const next = { ...old };
+    if (same(field, value)) delete next[field]; else next[field] = { op: 'in', value: [value] };
+    return next;
+  });
   const text = query.toLowerCase();
-  const visible = filterDecisions(decisions, filters).filter((d) => !text ||
-    `${d.ip} ${d.reason} ${threatName(d.reason, d.engine)} ${d.host} ${d.path}`.toLowerCase().includes(text));
+  const visible = filterDecisions(rows, filters).filter((d) => !text ||
+    `${d.ip} ${d.reason} ${d.name} ${d.host} ${d.path}`.toLowerCase().includes(text));
   const sources = groupSources(visible);
-  const chips = Object.fromEntries(Object.entries(filters).filter(([field]) => !quick.some(([, f, value]) => f === field && same(f, value))));
+  const list = (field, values, shown = 2) => values.slice(0, shown).map((value, i) => (
+    <React.Fragment key={value}>{i > 0 && ', '}<Value field={field} value={value} /></React.Fragment>
+  ));
   return (
+    <ValueMenu fields={fields} filters={filters} onChange={setFilters}>
     <Paper withBorder className="panel">
       <div className="panel-head"><h2>Who was stopped</h2>
         <span className="muted">{number(sources.length)} {sources.length === 1 ? 'address' : 'addresses'} · {number(visible.length)} of {number(decisions.length)} latest decisions</span></div>
       <div className="filter-bar inline">
         <div className="filter-row">
           <SearchBox placeholder="Search IP, threat or service" onSearch={setQuery} />
-          <FilterMenu fields={fields} filters={filters} onChange={setFilter} />
+          <FilterMenu fields={fields} filters={filters} onChange={setFilters} />
         </div>
         <div className="filter-chips">
           <div className="quick-filters" role="group" aria-label="Quick filters">
             {quick.map(([label, field, value]) => <button key={label} type="button" aria-pressed={same(field, value)}
-              onClick={() => setFilter(field, same(field, value) ? null : { op: 'in', value: [value] })}>{label}</button>)}
+              onClick={() => toggle(field, value)}>{label}</button>)}
           </div>
           {query && <Chip label="Search" onRemove={() => setQuery('')}>Matches {query}</Chip>}
-          <FilterChips fields={fields} filters={chips} onChange={setFilter} />
+          <FilterChips fields={fields} filters={filters} onChange={setFilters} skip={quick.filter(([, f, v]) => same(f, v)).map(([, f]) => f)} />
           {(query || Object.keys(filters).length > 0) && <button type="button" className="clear-filters" onClick={() => { setFilters({}); setQuery(''); }}>Clear all</button>}
         </div>
       </div>
       <div className="sources">
         <div className="sources-head" aria-hidden="true"><span>Source</span><span>What</span><span>Where</span><span>Blocked</span><span>State</span><span /></div>
-        {sources.map((source) => (
-          <button type="button" className={`source-row${source.banned ? ' banned' : ''}`} key={source.ip} onClick={() => onOpen(source.ip)}>
-            <span className="source-ip"><code>{source.ip}</code><small>{ago(source.time)}</small></span>
-            <span className="source-what"><b>{[...source.threats].slice(0, 2).join(', ')}{source.threats.size > 2 && ` +${source.threats.size - 2}`}</b><small>{[...source.engines].join(' · ')}</small></span>
-            <span className="source-where" title={[...source.hosts].join(', ')}>{[...source.hosts].slice(0, 2).join(', ')}{source.hosts.size > 2 && <small> +{source.hosts.size - 2} more</small>}</span>
-            <span className="source-count"><b>{number(source.requests)}</b></span>
-            <span className="source-state">
-              {source.banned ? <><span className="pill tone-bad">Banned</span>{source.expires && <small>{duration(source.expires)} left</small>}</>
-                : <span className={`pill tone-${tone(source.decisions[0])}`}>{[...source.actions][0] === 'Blocked' ? 'Blocked' : decisionAction(source.decisions[0])}</span>}
-            </span>
-            <ChevronRight size={16} aria-hidden="true" />
-          </button>
-        ))}
+        {sources.map((source) => {
+          const threats = [...source.threats], hosts = [...source.hosts];
+          const state = source.banned ? 'IP ban active' : decisionAction(source.actions.has('Blocked') ? { action: 'Blocked' } : source.decisions[0]);
+          return (
+            <div className={`source-row${source.banned ? ' banned' : ''}`} key={source.ip} onClick={() => onOpen(source.ip)}>
+              <span className="source-ip"><code><Value field="source" value={source.ip} /></code><small>{ago(source.time)}</small></span>
+              <span className="source-what"><b>{list('name', threats)}{threats.length > 2 && ` +${threats.length - 2}`}</b>
+                <small>{[...source.engines].map((engine, i) => <React.Fragment key={engine}>{i > 0 && ' · '}<Value field="engine" value={engine} /></React.Fragment>)}</small></span>
+              <span className="source-where">{list('host', hosts)}{hosts.length > 2 && <small> +{hosts.length - 2} more</small>}</span>
+              <span className="source-count"><b>{number(source.requests)}</b></span>
+              <span className="source-state">
+                <Value field="action" value={state} title={state} className={`pill tone-${source.banned ? 'bad' : state === 'Request blocked' ? 'warn' : 'none'}`}>
+                  {source.banned ? 'Banned' : state === 'Request blocked' ? 'Blocked' : state === 'Detection only' ? 'Detected' : state}
+                </Value>
+                {source.banned && source.expires && <small>{duration(source.expires)} left</small>}
+              </span>
+              <button type="button" className="source-open" aria-label={`Details of ${source.ip}`} onClick={(e) => { e.stopPropagation(); onOpen(source.ip); }}>
+                <ChevronRight size={16} />
+              </button>
+            </div>
+          );
+        })}
         {!sources.length && <p className="event-empty">No decisions match these filters.</p>}
       </div>
     </Paper>
+    </ValueMenu>
   );
 }
 
@@ -275,13 +303,17 @@ export default function Security({ state }) {
           </div>
         </div>
       </Paper>
-      {targets.length > 0 && <Paper withBorder className="panel">
+      {targets.length > 0 && <ValueMenu fields={[{ field: 'service', label: 'Service' }]} filters={decisionFilters} onChange={setDecisionFilters}>
+      <Paper withBorder className="panel">
         <div className="panel-head"><h2>Where they aimed</h2><span className="muted">{periodLabel}</span></div>
         <div className="targets">
           <div className="targets-head" aria-hidden="true"><span>Service</span><span>Blocked</span><span /><span>Detected only</span><span>Inspected</span></div>
           {targets.map((t) => (
             <div key={t.service}>
-              <span>{names.get(t.service) ?? 'Previous route'}</span>
+              {/* An older edge does not say which service a decision was about. */}
+              <span>{decisions.some((d) => d.service)
+                ? <Value field="service" value={t.service} label={names.get(t.service) ?? 'Previous route'} />
+                : names.get(t.service) ?? 'Previous route'}</span>
               <span><b>{number(t.blocked)}</b> <small>{percent(t.blocked, t.inspected)}</small></span>
               <i className="volume"><i style={{ width: `${t.blocked / Math.max(1, targets[0].blocked) * 100}%` }} /></i>
               <span>{number(t.detected)}</span>
@@ -289,8 +321,9 @@ export default function Security({ state }) {
             </div>
           ))}
         </div>
-      </Paper>}
-      <Sources decisions={decisions} filters={decisionFilters} setFilters={setDecisionFilters} query={query} setQuery={setQuery} onOpen={(ip) => setDialog({ kind: 'source', ip })} />
+      </Paper>
+      </ValueMenu>}
+      <Sources names={names} decisions={decisions} filters={decisionFilters} setFilters={setDecisionFilters} query={query} setQuery={setQuery} onOpen={(ip) => setDialog({ kind: 'source', ip })} />
     </div>}
     {tab === 'alerts' && <Monitoring key="alerts" state={state} view="alert" serviceFilter />}
     {tab === 'audit' && <Monitoring key="audit" state={state} audit serviceFilter />}

@@ -39,7 +39,11 @@ const queries = [{}, { kind: 'traffic', hideUptimeKuma: true, hideCS2Renderer: t
   { kind: 'administration' }, { services: [service, 'catch-all'] }, { services: [] }, { service },
   ...[['service', 'equals', service], ['event', 'contains', 'probe'], ['status', 'in', ['403', '502']], ['status', 'empty', ''],
     ['method', 'excludes', 'get'], ['severity', 'equals', 'WARNING'], ['role', 'present', ''], ['suspicious', 'equals', 'Suspicious']]
-    .map(([name, op, value]) => ({ columns: { [name]: { op, value } } }))];
+    .map(([name, op, value]) => ({ columns: { [name]: { op, value } } })),
+  // Hidden values, alone and combined with what is shown; host and path are answered from the events.
+  { columns: { '!status': { op: 'not', value: ['403', '502'] }, '!service': { op: 'not', value: ['management'] } } },
+  { columns: { method: { op: 'in', value: ['GET', 'POST'] }, '!method': { op: 'not', value: ['post'] }, '!event': { op: 'not', value: [], contains: ['PROBE'] } } },
+  { columns: { '!host': { op: 'not', value: ['site.example.net'] } } }, { columns: { path: { op: 'in', value: ['/1'] } } }];
 
 // The same report computed from hourly counts and from the events themselves.
 function compare(archive, method, query) {

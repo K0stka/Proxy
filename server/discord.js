@@ -45,8 +45,18 @@ export class DiscordAlerts {
     return { enabled: config.enabled, configured: Boolean(config.botToken && config.recipientId),
       botToken: '•'.repeat(config.botToken.length), recipientId: config.recipientId,
       ...saved, error: saved.error === staleStatus ? null : saved.error,
-      active: Object.values(this.state().conditions).filter((c) => c.notified)
-        .map((c) => ({ title: c.title, since: new Date(c.since).toISOString() })) };
+      active: Object.entries(this.state().conditions)
+        .filter(([key, c]) => c.notified && !this.unchecked().some((id) => key === `backend:${id}`))
+        .map(([, c]) => c).map((c) => ({ title: c.title, since: new Date(c.since).toISOString() })) };
+  }
+  unchecked() {
+    return this.store.get('unchecked', []);
+  }
+  // Turning a route's check off ends its condition silently; nothing recovered.
+  forget(id) {
+    const state = this.state();
+    delete state.conditions[`backend:${id}`];
+    this.store.set('discord-state', state);
   }
   state() {
     return this.store.get('discord-state', { cursor: null, conditions: {}, outbox: [], known: [], updateFailed: null });
@@ -135,6 +145,8 @@ export class DiscordAlerts {
       impact: 'Impact: routes cannot be published or inspected, and public sites may be unreachable.',
       action: 'Do: check the edge container and proxy-handoff service on the VPS.' });
     const health = this.health;
+    const unchecked = new Set(this.unchecked());
+    for (const id of unchecked) delete state.conditions[`backend:${id}`];
     if (health?.crowdsec) {
       add('crowdsec', !health.crowdsec.available, { sustain: 10 * MINUTE, path: 'security', title: 'CrowdSec is down',
         impact: this.failureMode() === 'deny' ? 'Impact: protected sites are refusing requests.'
@@ -151,7 +163,7 @@ export class DiscordAlerts {
       complete.push('backend:');
       for (const route of routes) {
         const up = health.backends[route.id];
-        if (up === undefined) continue;
+        if (up === undefined || unchecked.has(route.id)) continue;
         if (up) known.add(route.id);
         // Only a service that has worked can go down; one never reachable is still being set up.
         add(`backend:${route.id}`, !up && known.has(route.id), { sustain: 10 * MINUTE, path: 'logs',
