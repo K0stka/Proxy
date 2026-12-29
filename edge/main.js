@@ -35,6 +35,7 @@ import { Store } from '../shared/store.js';
 import { startMonitor } from './monitor.js';
 import { LogStore, logQuery } from '../shared/log-store.js';
 import { Security } from './security.js';
+import { probeBackends } from './backends.js';
 import { logBounds } from '../shared/log-store.js';
 
 process.umask(0o007);
@@ -333,7 +334,8 @@ const server = http.createServer({ maxHeaderSize: 8192 }, async (req, res) => {
       return;
     }
     if (req.url === '/status' && req.method === 'GET') {
-      json(res, { ...applied, error: failed });
+      json(res, { ...applied, error: failed,
+        health: { crowdsec: security.health(), logError: logArchive.error, backends } });
       return;
     }
     if (req.url === '/certificates/changed' && req.method === 'GET') {
@@ -410,6 +412,9 @@ const certTimer = setInterval(
 certTimer.unref();
 const securityTimer = security.enabled ? setInterval(() => security.status().catch(() => {}), 15000) : null;
 securityTimer?.unref();
+let backends = {};
+const backendTimer = setInterval(() => probeBackends(snapshot.routes).then((value) => { backends = value; }).catch(() => {}), 60000);
+backendTimer.unref();
 for (const signal of ['SIGINT', 'SIGTERM'])
   process.on(signal, () => {
     if (shuttingDown) return;
@@ -419,6 +424,7 @@ for (const signal of ['SIGINT', 'SIGTERM'])
     for (const timer of updateTimers.values()) clearTimeout(timer);
     clearInterval(certTimer);
     clearInterval(securityTimer);
+    clearInterval(backendTimer);
     securityServer.close();
     server.close();
     traffic.close();

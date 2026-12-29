@@ -6,15 +6,30 @@ One Komodo stack on the VPS, with a Tailscale HTTPS management address, an optio
 
 The main screen is a routing workspace: discovered services on one side, their public hostname or port mapping on the other. Select a service and port, choose a hostname, check reachability, then publish. No configuration editor is required.
 
-Navigation: **Routes · Services · Folders · Domains · Settings**.
+Navigation: **Routes · Services · Folders · Domains · Logs · Security · Settings**.
 
-- **Routes:** Websites and TCP/UDP tabs; destination, exposure, status, edit/disable actions.
+- **Routes:** Type tabs with counts and an enabled total; destination, status, open, edit and disable actions.
+- **Logs:** Filter bar, summary figures and traffic chart, a per-service table, then requests.
+- **Security:** Protection status, blocked traffic over time, targeted services, sources that were stopped, alerts, policy, allowed addresses and audit logs.
 - **Services:** Rows grouped by host, with service names, Docker-style `host:internal (protocol)` port mappings and icon actions. Stale discovery and per-server failures remain visible; the update timestamp is omitted.
 - **Domains:** Individual Add/Edit flows, apex-only or apex-plus-wildcard coverage, expiry, renewal status, and last failure.
 - **Folders:** Folder paths and inclusion/exclusion rules.
 - **Settings:** One scrolling page with admin hostname, shared certificate preferences/email, and passkeys. Core connection is configured in environment; servers and published ports are discovered automatically.
 
 Use Mantine components throughout, with warm neutral surfaces, a deep navy horizontal navigation bar on desktop, restrained teal accents, consistent form spacing and compact readable rows. On phones, use a compact header, a fixed five-item bottom navigation, touch-sized actions, stacked cards and single-column forms. Light and dark themes share the same layout. File patterns and network ranges use editable chips. Route creation uses a full-page step-by-step wizard with review before saving. Route editing shows all settings on one page; a leading switch in Routes enables or disables each route. Folder rules are edited in Folders. Desktop routes use a name column and one mapping column centered on aligned arrows, with filters next to the page title. Service destinations show the service and its host. Services and Domains use full-width rows; Services groups rows by host and shows ports as `host:internal (protocol)`. Routes, Services and Folders phone cards use one 2x2 unit with the icon centered in a left column that spans both rows, the identity top-right and the detail bottom-right on a single elided line, then a footer holding the state on the left and the inline icon actions on the right; Domains keep their two-line identity and fact grid with the same footer. Folders uses the same row design as Services, with names, left-aligned paths and icon actions. Route creation returns to Routes when saved or cancelled. Wizards show Cancel on the first step and Back on later steps. Domain subtitles show the apex name and optional wildcard coverage, without a redundant Ready label. Settings shows all sections in one scrolling column with subtitles. Main navigation and wizard progress stay fixed while long content scrolls. Status always has a text label. Advanced options stay collapsed. Live edits use the same validated activation and rollback as publishing. Runtime theme styles use a fresh CSP nonce per HTML response; inline scripts remain blocked.
+
+### Logs, security and data tables
+
+Each block answers one question: is anything wrong, what, where, who. Nothing is shown twice and no pie or donut charts are used.
+
+- **One filter bar:** period (segmented control; a select on phones), services, a search box (status code, IP address or URL text), a Filter menu holding every column with the operators contains, equals, does not equal, is empty, is not empty or a checkbox list, and Download. Below it, one-tap quick filters and a removable, editable chip for every active filter, including a chart-selected interval. The row keeps its height when empty and stays on screen while scrolling on desktop.
+- **Filter from the data:** clicking a status, address, event, action or service keeps only that value. Summary figures and detection sources are filters too.
+- **Rows, not wide grids:** events are grouped by day, identical consecutive events collapse into one expandable row, and errors carry a colored edge. Phones use two or three lines per event; no table scrolls sideways.
+- **Detail drawer:** a row opens a side panel (bottom sheet on phones) with every field, "Only this" and "Hide" per value, and the address actions (allow, remove ban).
+- **Charts:** requests and errors are two aligned panels with their own scales, never a dual axis. The service table replaces per-outcome charts: volume, trend, success rate and each service's count and share of successful, 4xx and 5xx responses.
+- **Sources:** recent decisions are grouped by address, with readable threat names; raw rule names stay in the drawer.
+- **Color:** `--ok`, `--warn` and `--bad` are defined per color scheme and always accompanied by a number or label.
+- **Loading:** progress is a line fixed to the top of the window and stale content dims. Loading never moves the layout.
 
 ## Deployment
 

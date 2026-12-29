@@ -31,12 +31,13 @@ export function ListSkeleton({ rows = 3, label = 'Loading' }) {
   );
 }
 
+// Fixed to the top of the window: progress must never move the page.
 export function ProgressBar({ active, label }) {
   const visible = useDelayed(active);
   return (
     <div className={`progress${visible ? ' visible' : ''}`} role="status">
       <i />
-      <span>{visible ? label : ''}</span>
+      <span className="visually-hidden">{visible ? label : ''}</span>
     </div>
   );
 }

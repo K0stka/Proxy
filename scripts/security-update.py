@@ -22,6 +22,7 @@ from urllib.parse import urlparse
 
 SERVICES = ('control', 'edge', 'files', 'certificates', 'crowdsec')
 TEMPLATE_PATH = Path('/var/lib/proxy-handoff/templates.json')
+DEPLOYMENTS = Path('/var/lib/proxylogs/host/deployments.jsonl')
 
 
 @contextmanager
@@ -90,6 +91,17 @@ def cleanup_docker_artifacts():
                 print('Docker cleanup: ' + result.stdout.strip().splitlines()[-1], flush=True)
         except Exception as error:
             print('Docker cleanup warning: ' + type(error).__name__, flush=True)
+
+
+def record_outcome(event):
+    """The app imports these records and sends an alert while the last update has failed."""
+    try:
+        fd = os.open(DEPLOYMENTS, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+        with os.fdopen(fd, 'a') as output:
+            output.write(json.dumps({'time': time.strftime('%Y-%m-%dT%H:%M:%S+00:00', time.gmtime()),
+                                     'event': 'deployment.' + event}) + '\n')
+    except OSError:
+        pass  # Log storage is optional.
 
 
 def containers():
@@ -330,9 +342,8 @@ def main():
         refresh = ['--build-arg', 'PROXY_SECURITY_REFRESH=' + time.strftime('%Y-%m-%d', time.gmtime())]
         with stage('Build validation image and run application tests'):
             run(['docker', 'build', '--pull', *refresh, '-f', 'containers/check.Dockerfile', '-t', 'proxy-security-check', '.'], cwd=candidate)
-        for service in SERVICES:
-            with stage('Build ' + service + ' image'):
-                run(compose(candidate) + ['build', '--pull', *refresh, service], cwd=candidate)
+        with stage('Build service images'):
+            run(compose(candidate) + ['build', '--pull', *refresh, *SERVICES], cwd=candidate)
         with stage('Run isolated container and CrowdSec integration tests'):
             run(['docker', 'run', '--rm', '--memory', '768m', '--cpus', '1',
                  '--mount', 'type=bind,source=/var/run/docker.sock,target=/var/run/docker.sock',
@@ -381,7 +392,8 @@ def main():
         if candidate.exists():
             shutil.rmtree(candidate)
         # Failed validations also create build cache and dangling intermediate images.
-        cleanup_docker_artifacts()
+        with stage('Remove unused build cache and images'):
+            cleanup_docker_artifacts()
     (args.state / 'last-success.json').write_text(json.dumps({
         'time': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
         'revision': revision,
@@ -393,6 +405,7 @@ def main():
             shutil.rmtree(old)
     print('Proxy security update passed tests and health verification', flush=True)
     print('PROXY_DEPLOYED_REVISION=' + revision, flush=True)
+    record_outcome('update_succeeded')
 
 
 if __name__ == '__main__':
@@ -406,4 +419,5 @@ if __name__ == '__main__':
         elif isinstance(error, subprocess.CalledProcessError):
             detail += ': exit ' + str(error.returncode) + ' from ' + str(error.cmd[0])
         print('Proxy security update failed: ' + detail, file=sys.stderr, flush=True)
+        record_outcome('update_failed')
         sys.exit(1)

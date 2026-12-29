@@ -6,6 +6,7 @@ import Help from './help.jsx';
 import { useToast } from './toasts.jsx';
 import { mutate, useRemembered, useResource } from './resource.js';
 import { LoadError } from './status.jsx';
+import { formatDateTime } from './date-time.js';
 
 export default function DiscordAlerts() {
   const report = useToast();
@@ -30,9 +31,12 @@ export default function DiscordAlerts() {
   }
   return <form onSubmit={(e) => { e.preventDefault(); action('save'); }}>
     <Stack gap="lg">
-      <Group justify="space-between"><h2>Discord DMs</h2><Help label="About Discord notifications">DMs are sent for recovery code use, new device enrollment, repeated failed admin sign-ins and CrowdSec outages. Repeated per-request security inspection warnings, recovery notices and other traffic alerts remain in Logs. Repeats are counted together, with at most one automatic DM every five minutes. Enabling starts with new alerts.</Help></Group>
+      <Group justify="space-between"><h2>Discord DMs</h2><Help label="About Discord notifications">You are messaged only when something needs you: the edge or CrowdSec down, a service unreachable, a certificate not renewing, a nearly full disk, logs not saving, a failed update or rollback, and passkey or recovery code changes. Outages must last a few minutes first, and you are told when they recover. Scanners and bans stay in Logs.</Help></Group>
       <LoadError error={resource.error} onRetry={resource.reload} busy={resource.fetching} />
       {status?.error && <Alert color="yellow">{status.error}</Alert>}
+      {status?.active?.length > 0 && <Alert color="yellow" title="Ongoing problems">
+        {status.active.map((problem) => <div key={problem.title}>{problem.title}, since {formatDateTime(problem.since)}</div>)}
+      </Alert>}
       <Switch label="Enable Discord DMs" checked={enabled} disabled={!status || Boolean(busy)} onChange={(e) => edit('enabled', e.currentTarget.checked)} />
       <PasswordInput label="Bot token"
         description="Discord Developer Portal → your application → Bot → Token."

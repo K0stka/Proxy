@@ -4,6 +4,10 @@ RUN git clone https://github.com/crowdsecurity/lua-cs-bouncer.git /bouncer \
     && git clone --branch v0.17.2 --depth 1 https://github.com/ledgetech/lua-resty-http.git /http \
     && git clone --branch v0.15 --depth 1 https://github.com/openresty/lua-resty-string.git /string
 FROM node:26-alpine3.24
+# Dependencies come before the daily refresh so that it does not reinstall them.
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
 ARG PROXY_SECURITY_REFRESH
 RUN apk upgrade --no-cache && apk add --no-cache nginx nginx-mod-stream nginx-mod-http-lua lua5.1-cjson openssl ca-certificates setpriv \
     && addgroup -g 10000 proxy && adduser -D -H -u 10002 -G proxy edge \
@@ -15,9 +19,6 @@ COPY --from=bouncer /string/lib /usr/local/share/lua/5.1
 COPY --from=bouncer /bouncer/LICENSE /usr/share/licenses/lua-cs-bouncer/LICENSE
 COPY --from=bouncer /http/LICENSE /usr/share/licenses/lua-resty-http/LICENSE
 COPY --from=bouncer /string/README.markdown /usr/share/licenses/lua-resty-string/README.markdown
-WORKDIR /app
-COPY package.json package-lock.json ./
-RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
 COPY edge ./edge
 COPY shared ./shared
 COPY containers/handoff-agent.js ./containers/handoff-agent.js

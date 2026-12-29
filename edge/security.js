@@ -92,6 +92,7 @@ export class Security {
         updating, decisions: [], alerts: [] };
     }
     const healthy = engine.available && !engine.error;
+    if (this.enabled) this.engineHealth = { available: Boolean(engine.available), error: engine.error ?? null };
     if (!(engine.updating && !healthy) && this.lastHealth !== healthy) {
       if (!healthy || this.lastHealth !== null) this.monitor.add({ type: 'alert', service: 'management', severity: healthy ? 'info' : 'warning', event: healthy ? 'CrowdSec recovered' : engine.error });
       this.lastHealth = healthy;
@@ -120,6 +121,8 @@ export class Security {
           expires: ban?.duration ?? null };
       }) };
   }
+  // The latest periodic check, cheap enough to include in every edge status.
+  health() { return this.engineHealth ?? null; }
   summary(bounds) { return this.archive.securitySummary(bounds); }
 }
 function sameIP(a, b) {

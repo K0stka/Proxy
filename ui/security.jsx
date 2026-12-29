@@ -1,22 +1,22 @@
-import React, { useEffect, useState } from 'react';
-import { Alert, Badge, Group, Paper, Select, Stack, Switch, Table, TextInput, Textarea, Tooltip } from '@mantine/core';
-import { ShieldCheck, ShieldOff, ShieldAlert, Activity, RefreshCw, Plus, Trash2, ArrowUpRight } from 'lucide-react';
+import React, { useState } from 'react';
+import { Alert, Group, Paper, Select, Stack, Switch, Tooltip } from '@mantine/core';
+import { ShieldCheck, ShieldOff, RefreshCw, Plus, Trash2, ArrowUpRight, ChevronRight } from 'lucide-react';
 import { Button } from './controls.jsx';
 import Modal from './dialog.jsx';
 import Help from './help.jsx';
 import { useToast } from './toasts.jsx';
-import { formatDateTime } from './date-time.js';
 import { logPeriod, logPeriods } from './log-period.js';
-import Monitoring, { ColumnFilter, LogTableSkeleton } from './monitoring.jsx';
+import Monitoring from './monitoring.jsx';
 import { decisionAction, decisionFilterValue, filterDecisions } from '../shared/security-filters.js';
 import { api } from './api.js';
 import { mutate, useDelayed, useHeld, useRemembered, useResource } from './resource.js';
-import { LoadError, ProgressBar } from './status.jsx';
+import { ListSkeleton, LoadError, ProgressBar } from './status.jsx';
+import { ago, duration, formatDateTime, groupSources, number, percent, threatName } from './format.js';
+import { Chip, FilterChips, FilterMenu, PeriodPicker, SearchBox } from './filters.jsx';
+import DetailDrawer, { Fields } from './drawer.jsx';
+import AllowDialog from './allow-dialog.jsx';
+import { allowAddress, releaseBan } from './addresses.js';
 
-const initialPolicy = { mode: 'block', waf: true, behavior: true, reputation: true, updates: true, duration: '4h', failure: 'allow', routes: {}, appsecExceptions: { socketIo: true, cs2AdminConfigPut: true, immichMethods: true } };
-function readPreview() {
-  try { return JSON.parse(sessionStorage.getItem('proxy-security-preview') ?? '{}'); } catch { return {}; }
-}
 const modes = [{ value: 'block', label: 'Monitor & block' }, { value: 'monitor', label: 'Monitor only' }, { value: 'off', label: 'Off' }];
 const crowdsecAppsecGuide = 'https://docs.crowdsec.net/docs/appsec/crs/intro/';
 const anomalyGuide = 'https://coreruleset.org/docs/concepts/anomaly_scoring/';
@@ -46,61 +46,159 @@ function explainDecision(decision) {
     link: crowdsecAppsecGuide, linkLabel: 'About CrowdSec AppSec and OWASP CRS',
   };
   const scenario = rule.match(/^([a-z0-9_-]+)\/([a-z0-9_-]+)$/i);
-  if (scenario) {
-    const name = scenario[2].replace(/-/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
-    return {
-      threat: `${name} detection`, rule,
-      link: `https://app.crowdsec.net/hub/author/${encodeURIComponent(scenario[1])}/scenarios/${encodeURIComponent(scenario[2])}`,
-      linkLabel: 'View this detection on CrowdSec Hub',
-    };
-  }
+  if (scenario) return {
+    threat: threatName(rule), rule,
+    link: `https://app.crowdsec.net/hub/author/${encodeURIComponent(scenario[1])}/scenarios/${encodeURIComponent(scenario[2])}`,
+    linkLabel: 'View this detection on CrowdSec Hub',
+  };
   return { threat: decision.reason, rule: rule || decision.reason, link: crowdsecAppsecGuide, linkLabel: 'Browse CrowdSec rules and documentation' };
 }
-const reasons = [
-  ['Application firewall match', 'CrowdSec application security rule', '/.env', 'WAF', 'home.example.net'],
-  ['HTTP scanning', 'Repeated requests to missing resources', '/wp-admin', 'Behavior', 'Unmatched hosts'],
-  ['Remote code execution', 'anomaly score block: rce: 10, anomaly: 10,', '/?exec=whoami', 'WAF', 'home.example.net'],
-  ['Known malicious IP', 'Community reputation decision', '/login', 'Reputation', 'media.example.net'],
-  ['Path traversal', 'OWASP CRS · directory traversal', '/assets/../../etc/passwd', 'WAF', 'home.example.net'],
-  ['HTTP probing', 'Repeated sensitive path requests', '/.git/config', 'Behavior', 'Unmatched hosts'],
-];
-const seedDecisions = reasons.map(([reason, rule, path, engine, host], i) => ({ id: i + 1, reason, rule, path, engine, host,
-  ip: `198.51.100.${24 + i * 17}`, requests: [482, 317, 186, 123, 72, 0][i], age: [2, 8, 14, 26, 41, 56][i],
-  action: i === 5 ? 'Detected' : 'Blocked', banned: i === 3 }));
 
-function Metric({ label, value, detail, icon: Icon }) {
-  return <Paper withBorder className="logs-metric"><div className="logs-metric-label">{label}<Icon size={17} /></div><strong>{value}</strong><span>{detail}</span></Paper>;
+const engines = [['WAF', 'WAF rules'], ['Behavior', 'Behavioral detection'], ['Reputation', 'IP reputation'], ['Availability', 'Engine unavailable']];
+const decisionFields = [['source', 'Source'], ['threat', 'Threat / service'], ['engine', 'Source of decision'], ['action', 'Action'], ['requests', 'Blocked requests'], ['expires', 'Expires']];
+const tone = (decision) => (decision.banned ? 'bad' : decision.action === 'Blocked' ? 'warn' : decision.action === 'Allowed' ? 'ok' : 'none');
+
+function BlockedChart({ buckets, from, to }) {
+  const format = new Intl.DateTimeFormat('en-GB', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+  const step = (to - from) / Math.max(1, buckets.length);
+  const rows = [['Blocked', 'blocked', 'warn'], ['Inspected', 'total', 'requests']];
+  return (
+    <div className="blocked-chart">
+      {rows.map(([label, key, color]) => {
+        const peak = Math.max(1, ...buckets.map((b) => b[key]));
+        return (
+          <div key={key} className={`slots ${color}`}>
+            <span className="muted">{label} <small>peak {number(peak === 1 && !buckets.some((b) => b[key]) ? 0 : peak)}</small></span>
+            <div>
+              {buckets.map((bucket, i) => (
+                <Tooltip key={i} withArrow events={{ hover: true, focus: true, touch: true }}
+                  label={<>{format.format(from + i * step)} – {format.format(from + (i + 1) * step)}<br />{number(bucket.blocked)} blocked of {number(bucket.total)} inspected</>}>
+                  <span tabIndex={key === 'blocked' ? 0 : -1} aria-label={`${bucket.blocked} blocked of ${bucket.total} inspected requests`}>
+                    <i style={{ height: `${bucket[key] ? Math.max(4, bucket[key] / peak * 100) : 0}%` }} />
+                  </span>
+                </Tooltip>
+              ))}
+            </div>
+          </div>
+        );
+      })}
+      <div className="slots-axis muted"><span>{format.format(from)}</span><span>Now</span></div>
+    </div>
+  );
+}
+
+function SourceDrawer({ source, allowed, busy, onClose, onAllow, onRelease }) {
+  return (
+    <DetailDrawer title={<code className="drawer-ip">{source.ip}</code>} onClose={onClose}>
+      <div className="detail-summary">
+        <span className={`pill tone-${source.banned ? 'bad' : 'none'}`}>{source.banned ? 'IP ban active' : allowed ? 'Allowed' : 'No active ban'}</span>
+        <span className="muted">Last seen {ago(source.time)} · {number(source.requests)} blocked requests</span>
+      </div>
+      {source.decisions.map((decision) => {
+        const explanation = explainDecision(decision);
+        return (
+          <section className="decision" key={decision.id}>
+            <h3>{threatName(decision.reason, decision.engine)}</h3>
+            <Fields items={[
+              ['Outcome', <span className={`pill tone-${tone(decision)}`}>{decisionAction(decision)}</span>],
+              ['Threat', explanation.threat], ['Rule', explanation.rule], ['Decided by', decision.engine], ['Service', decision.host],
+              ['Request', <code>{`${decision.method || 'Request'} ${decision.path}`}</code>],
+              ['Enforcement', decision.banned ? 'Active IP ban · requests stopped at the edge' : decision.action === 'Blocked' ? 'This request received HTTP 403 at the edge' : 'Request allowed'],
+              ['Blocked requests', number(decision.requests)], ['Last seen', formatDateTime(decision.time)],
+              ['Expires', decision.expires ? duration(decision.expires) : '—'],
+            ]} />
+            {explanation.detail && <p>{explanation.detail}</p>}
+            <p className="decision-links">
+              <a href={explanation.link} target="_blank" rel="noreferrer">{explanation.linkLabel} <ArrowUpRight size={14} /></a>
+              {explanation.secondaryLink && <a href={explanation.secondaryLink} target="_blank" rel="noreferrer">{explanation.secondaryLinkLabel} <ArrowUpRight size={14} /></a>}
+            </p>
+          </section>
+        );
+      })}
+      {source.banned && <p>Removing a ban lets this address retry. New malicious requests can trigger another block.</p>}
+      <div className="detail-actions sticky">
+        {!allowed && <Button className="secondary" onClick={onAllow}>Allow address</Button>}
+        {source.banned && <Button className="primary" loading={busy} onClick={onRelease}>Remove ban</Button>}
+      </div>
+    </DetailDrawer>
+  );
+}
+
+function Sources({ decisions, filters, setFilters, query, setQuery, onOpen }) {
+  const setFilter = (field, filter) => setFilters((old) => {
+    const next = { ...old };
+    if (filter) next[field] = filter; else delete next[field];
+    return next;
+  });
+  const fields = decisionFields.map(([field, label]) => ({ field, label,
+    choices: ['engine', 'action'].includes(field) ? [...new Set(decisions.map((d) => decisionFilterValue(d, field)).filter(Boolean))] : null }));
+  const quick = [['Banned', 'action', 'IP ban active'], ['Blocked', 'action', 'Request blocked'], ['Detection only', 'action', 'Detection only']];
+  const same = (field, value) => filters[field]?.op === 'in' && filters[field].value.join() === value;
+  const text = query.toLowerCase();
+  const visible = filterDecisions(decisions, filters).filter((d) => !text ||
+    `${d.ip} ${d.reason} ${threatName(d.reason, d.engine)} ${d.host} ${d.path}`.toLowerCase().includes(text));
+  const sources = groupSources(visible);
+  const chips = Object.fromEntries(Object.entries(filters).filter(([field]) => !quick.some(([, f, value]) => f === field && same(f, value))));
+  return (
+    <Paper withBorder className="panel">
+      <div className="panel-head"><h2>Who was stopped</h2>
+        <span className="muted">{number(sources.length)} {sources.length === 1 ? 'address' : 'addresses'} · {number(visible.length)} of {number(decisions.length)} latest decisions</span></div>
+      <div className="filter-bar inline">
+        <div className="filter-row">
+          <SearchBox placeholder="Search IP, threat or service" onSearch={setQuery} />
+          <FilterMenu fields={fields} filters={filters} onChange={setFilter} />
+        </div>
+        <div className="filter-chips">
+          <div className="quick-filters" role="group" aria-label="Quick filters">
+            {quick.map(([label, field, value]) => <button key={label} type="button" aria-pressed={same(field, value)}
+              onClick={() => setFilter(field, same(field, value) ? null : { op: 'in', value: [value] })}>{label}</button>)}
+          </div>
+          {query && <Chip label="Search" onRemove={() => setQuery('')}>Matches {query}</Chip>}
+          <FilterChips fields={fields} filters={chips} onChange={setFilter} />
+          {(query || Object.keys(filters).length > 0) && <button type="button" className="clear-filters" onClick={() => { setFilters({}); setQuery(''); }}>Clear all</button>}
+        </div>
+      </div>
+      <div className="sources">
+        <div className="sources-head" aria-hidden="true"><span>Source</span><span>What</span><span>Where</span><span>Blocked</span><span>State</span><span /></div>
+        {sources.map((source) => (
+          <button type="button" className={`source-row${source.banned ? ' banned' : ''}`} key={source.ip} onClick={() => onOpen(source.ip)}>
+            <span className="source-ip"><code>{source.ip}</code><small>{ago(source.time)}</small></span>
+            <span className="source-what"><b>{[...source.threats].slice(0, 2).join(', ')}{source.threats.size > 2 && ` +${source.threats.size - 2}`}</b><small>{[...source.engines].join(' · ')}</small></span>
+            <span className="source-where" title={[...source.hosts].join(', ')}>{[...source.hosts].slice(0, 2).join(', ')}{source.hosts.size > 2 && <small> +{source.hosts.size - 2} more</small>}</span>
+            <span className="source-count"><b>{number(source.requests)}</b></span>
+            <span className="source-state">
+              {source.banned ? <><span className="pill tone-bad">Banned</span>{source.expires && <small>{duration(source.expires)} left</small>}</>
+                : <span className={`pill tone-${tone(source.decisions[0])}`}>{[...source.actions][0] === 'Blocked' ? 'Blocked' : decisionAction(source.decisions[0])}</span>}
+            </span>
+            <ChevronRight size={16} aria-hidden="true" />
+          </button>
+        ))}
+        {!sources.length && <p className="event-empty">No decisions match these filters.</p>}
+      </div>
+    </Paper>
+  );
 }
 
 export default function Security({ state }) {
-  const preview = !!document.querySelector('meta[name="proxy-preview"]');
   const [busy, setBusy] = useState(false);
   const report = useToast();
   const [tab, setTab] = useRemembered('security:tab', 'overview'), [period, setPeriod] = useRemembered('security:period', 'today'),
-    [decisionFilters, setDecisionFilters] = useRemembered('security:filters', {}), [draft, setDraft] = useRemembered('security:draft', null),
-    [filterTarget, setFilterTarget] = useState(null),
-    [mockSaved, setSaved] = useState(() => readPreview().saved ?? initialPolicy),
-    [mockDecisions, setDecisions] = useState(() => readPreview().decisions ?? seedDecisions),
-    [mockExceptions, setExceptions] = useState(() => readPreview().exceptions ?? [{ id: 1, ip: '192.0.2.18', note: 'Office connection', scope: 'All HTTP services' }]),
-    [dialog, setDialog] = useState(null), [address, setAddress] = useState(''), [note, setNote] = useState(''), [formError, setFormError] = useState(''),
-    [updated, setUpdated] = useState(Date.now() - 19 * 60000);
-  useEffect(() => {
-    if (!preview) return;
-    try { sessionStorage.setItem('proxy-security-preview', JSON.stringify({ saved: mockSaved, decisions: mockDecisions, exceptions: mockExceptions })); } catch { /* Preview still works when browser storage is unavailable. */ }
-  }, [mockSaved, mockDecisions, mockExceptions]);
+    [decisionFilters, setDecisionFilters] = useRemembered('security:filters', {}), [query, setQuery] = useRemembered('security:search', ''),
+    [draft, setDraft] = useRemembered('security:draft', null),
+    [dialog, setDialog] = useState(null);
   const long = ['week', 'month'].includes(period);
   const resource = useResource(`security:${period}`, (signal) => api(`/security?${new URLSearchParams(logPeriod(period))}`, { signal }),
-    { enabled: !preview, events: ['security', 'alerts'], every: long ? 30000 : 4000, poll: long ? 60000 : 15000 });
-  const data = preview ? null : resource.data, error = preview ? null : resource.error, stale = !preview && resource.previous;
+    { events: ['security', 'alerts'], every: long ? 30000 : 4000, poll: long ? 60000 : 15000 });
+  const { data, error, previous: stale } = resource;
   // Counts and the chart change less often than the decision rows.
-  const figures = useHeld(data ?? undefined, resource.dataKey, long ? 30000 : 10000);
-  const decisions = preview ? mockDecisions : data?.decisions ?? [];
-  const saved = preview ? mockSaved : data?.policy ?? initialPolicy;
+  const figures = useHeld(data, resource.dataKey, long ? 30000 : 10000);
+  const loading = !data, skeleton = useDelayed(loading && !error);
+  const saved = data?.policy;
   const policy = draft ?? saved;
-  const exceptions = preview ? mockExceptions : (data?.policy.exceptions ?? []).map((e) => ({ ...e, id: e.ip, scope: 'All HTTP services' }));
+  const exceptions = saved?.exceptions ?? [];
+  const decisions = data?.decisions ?? [];
   const load = resource.reload;
   async function persist(value) {
-    if (preview) { setSaved(structuredClone(value)); setDraft(null); return; }
     await api('/security/policy', { method: 'PUT', body: value });
     mutate(`security:${period}`, (old) => ({ ...old, policy: value }));
     setDraft(null);
@@ -110,144 +208,119 @@ export default function Security({ state }) {
     setBusy(true);
     try { await fn(); } catch (e) { report(e.message, true); } finally { setBusy(false); }
   }
-  async function release(decision) {
-    if (preview) setDecisions((items) => items.map((d) => d.id === decision.id ? { ...d, action: 'Ban removed', banned: false } : d));
-    else { await api('/security/release', { method: 'POST', body: { ip: decision.ip } }); await load(); }
-    setDialog(null); report('IP ban removed');
-  }
-  async function removeException(item) {
-    if (preview) setExceptions((items) => items.filter((e) => e.id !== item.id));
-    else await persist({ ...saved, exceptions: saved.exceptions.filter((e) => e.ip !== item.ip) });
-    setDialog(null); report('Allowed address removed');
-  }
-  function expiry(d) { return preview ? d.banned ? 'In 3 hours' : '—' : d.expires || '—'; }
   const dirty = JSON.stringify(saved) !== JSON.stringify(policy);
-  const active = decisions.filter((d) => d.banned);
-  const visible = filterDecisions(decisions, decisionFilters, preview);
-  const decisionColumns = [['source', 'Source'], ['threat', 'Threat / service'], ['engine', 'Source of decision'], ['action', 'Action'], ['requests', 'Blocked requests'], ['expires', 'Expires']];
-  const bounds = logPeriod(period);
-  const factor = (Date.parse(bounds.to) - Date.parse(bounds.from)) / 86400000 * 8;
-  const blockedBySource = preview ? [780, 305, 133].map((count) => Math.round(count * factor)) : ['WAF', 'Behavior', 'Reputation', 'Availability'].map((key) => figures?.counts.sources[key] ?? 0);
-  const blocked = preview ? blockedBySource.reduce((sum, count) => sum + count, 0) : figures?.counts.blocked ?? 0, inspected = preview ? Math.round(24816 * factor) : figures?.counts.inspected ?? 0;
+  const change = (key, value) => setDraft((p) => ({ ...(p ?? saved), [key]: value }));
   const periodLabel = logPeriods.find(([value]) => value === period)[1];
-  const weights = Array.from({ length: 36 }, (_, i) => 8 + Math.round((1 + Math.sin(i * 1.8)) * 8) + (i > 18 && i < 25 ? 85 - Math.abs(i - 21) * 17 : 0));
-  const weightTotal = weights.reduce((sum, n) => sum + n, 0);
-  const buckets = preview ? weights.map((n) => ({ blocked: Math.floor(n * blocked / weightTotal), total: Math.floor(n * inspected / weightTotal) })) : figures?.buckets ?? [];
-  if (preview) {
-    buckets[buckets.length - 1].blocked += blocked - buckets.reduce((sum, b) => sum + b.blocked, 0);
-    buckets[buckets.length - 1].total += inspected - buckets.reduce((sum, b) => sum + b.total, 0);
-  }
-  const chartPeak = Math.max(10, Math.ceil(Math.max(...buckets.map((b) => b.total)) / 10) * 10);
-  const bucketStart = Date.parse(bounds.from), bucketStep = (Date.parse(bounds.to) - bucketStart) / 36;
-  const bucketTime = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
-  function change(key, value) { setDraft((p) => ({ ...(p ?? saved), [key]: value })); }
-  function openException(ip = '') { setAddress(ip); setNote(''); setFormError(''); setDialog({ kind: 'exception' }); }
-  async function addException(e) {
-    e.preventDefault();
-    const ip = address.trim();
-    if (preview && (!/^(?:\d{1,3}\.){3}\d{1,3}$/.test(ip) || ip.split('.').some((v) => Number(v) > 255))) {
-      setFormError('Enter an IPv4 address, for example 192.0.2.18.'); return;
-    }
-    if (exceptions.some((item) => item.ip === ip)) { setFormError('This address is already allowed.'); return; }
-    if (!preview) {
-      await perform(async () => {
-        await persist({ ...saved, exceptions: [...saved.exceptions, { ip, note: note.trim() }] });
-        await api('/security/release', { method: 'POST', body: { ip } });
-        setDialog(null); report('Address allowed');
-      }); return;
-    }
-    setExceptions((items) => [...items, { id: Date.now(), ip, note: note.trim(), scope: 'All HTTP services' }]);
-    setDecisions((items) => items.map((d) => d.ip === ip ? { ...d, action: 'Allowed' } : d));
-    setDialog(null); report('Address allowed and existing block removed');
-  }
-  const loading = !preview && !data;
-  const skeleton = useDelayed(loading && !error);
+  const counts = figures?.counts, buckets = figures?.buckets ?? [];
+  const bounds = logPeriod(period);
+  const names = new Map([['catch-all', 'Wildcard / unmatched'], ['management', 'Management'], ...state.routes.map((r) => [r.id, r.name])]);
+  const targets = (figures?.services ?? []).filter((s) => s.blocked + s.detected > 0).sort((a, b) => b.blocked - a.blocked || b.detected - a.detected);
+  const source = dialog?.kind === 'source' ? groupSources(decisions).find((s) => s.ip === dialog.ip) : null;
+  const stoppedTotal = engines.reduce((sum, [key]) => sum + (counts?.sources[key] ?? 0), 0);
+  const healthy = data?.available;
   return <section className="monitoring logs-dashboard security-page" aria-label="Security" aria-busy={loading}>
+    <ProgressBar active={(stale || loading) && !error} label={`Loading ${periodLabel.toLowerCase()}…`} />
     <LoadError error={error} onRetry={load} busy={resource.fetching} />
     {data?.error && <Alert color="yellow">{data.error}</Alert>}
-    <ProgressBar active={!preview && (stale || !data) && !error} label={`Loading ${periodLabel.toLowerCase()}…`} />
-    {!loading && <Paper withBorder className="security-health">
-      <span className="security-health-icon">{saved.mode === 'block' ? <ShieldCheck size={24} /> : <ShieldOff size={24} />}</span>
-      <div className="security-health-copy"><h2>{!preview && !data.available ? 'Protection unavailable' : saved.mode === 'block' ? 'Protection is active' : saved.mode === 'monitor' ? 'Monitoring only' : 'Protection is off'}</h2><p>{!preview && !data.available ? `Requests follow your configured ${saved.failure === 'allow' ? 'allow' : 'deny'} fallback while CrowdSec recovers.` : saved.mode === 'block' ? 'Malicious HTTP requests are blocked before reaching your services.' : saved.mode === 'monitor' ? 'Threats are recorded. Requests are allowed through.' : 'HTTP inspection and automatic blocking are paused.'}</p></div>
-      <a className="security-guide" href="https://docs.crowdsec.net/docs/appsec/intro/" target="_blank" rel="noreferrer">CrowdSec guide <ArrowUpRight size={14} /></a>
-    </Paper>}
     {loading && !error && <Paper withBorder className={`security-health placeholder${skeleton ? ' visible' : ''}`} aria-hidden="true" />}
-    <Group justify="space-between" className="security-toolbar"><div className="filter-tabs" aria-label="Security views">{[['overview', 'Overview'], ['alerts', 'Alerts'], ['protection', 'Protection'], ['exceptions', 'Allowed addresses'], ['audit', 'Audit logs']].map(([value, label]) => <Button key={value} aria-pressed={tab === value} onClick={() => setTab(value)}>{label}</Button>)}</div>
-      {tab === 'overview' && <Select aria-label="Security period" value={period} onChange={setPeriod} allowDeselect={false} data={logPeriods.map(([value, label]) => ({ value, label }))} />}
-      {tab === 'alerts' || tab === 'audit' ? <div className="security-toolbar-filters" ref={setFilterTarget} /> : null}
-    </Group>
-    {tab === 'overview' && <div className={`security-overview${stale ? ' is-stale' : ''}`}>
-      <div className="logs-metrics">
-        <Metric label="Blocked requests" value={loading ? '—' : blocked.toLocaleString()} detail={loading ? 'Share of inspected HTTP requests' : `${(inspected ? blocked / inspected * 100 : 0).toFixed(1)}% of inspected HTTP requests`} icon={ShieldCheck} />
-        <Metric label="Detected threats" value={(preview ? Math.round(1386 * factor) : figures?.counts.detected)?.toLocaleString() ?? '—'} detail="Includes blocked and monitor-only matches" icon={ShieldAlert} />
-        <Metric label="Active banned IPs" value={(preview ? active.length : figures?.observedBans) ?? '—'} detail="Seen this period" icon={ShieldOff} />
-        <Metric label="Inspected requests" value={loading ? '—' : inspected.toLocaleString()} detail="HTTP traffic across protected services" icon={Activity} />
+    {!loading && <Paper withBorder className={`security-health ${!healthy ? 'bad' : saved.mode === 'block' ? 'ok' : 'warn'}`}>
+      <span className="security-health-icon">{healthy && saved.mode === 'block' ? <ShieldCheck size={20} /> : <ShieldOff size={20} />}</span>
+      <div className="security-health-copy">
+        <h2>{!healthy ? 'Protection unavailable' : saved.mode === 'block' ? 'Protection is active' : saved.mode === 'monitor' ? 'Monitoring only' : 'Protection is off'}</h2>
+        <p>{!healthy ? `Requests follow your configured ${saved.failure === 'allow' ? 'allow' : 'deny'} fallback while CrowdSec recovers.` : saved.mode === 'block' ? 'Malicious HTTP requests are blocked before reaching your services.' : saved.mode === 'monitor' ? 'Threats are recorded. Requests are allowed through.' : 'HTTP inspection and automatic blocking are paused.'}</p>
       </div>
-      <div className="logs-chart-grid">
-        <Paper withBorder className="logs-surface"><div className="logs-panel-heading"><h2>Blocked requests</h2><Help label="About blocked requests">Cyan shows all inspected HTTP requests. Orange shows the blocked portion of each time slot.</Help></div>
-          <svg viewBox="0 0 640 200" className="logs-traffic-chart security-chart" role="img" aria-label={loading ? 'Loading blocked requests' : `Blocked requests over the selected period; ${blocked.toLocaleString()} blocked of ${inspected.toLocaleString()} inspected requests`}>
-            {[40, 95, 150].map((y, i) => <g key={y}><line x1="36" y1={y} x2="626" y2={y} className="logs-grid-line" />{!loading && <text x="0" y={y + 4} className="logs-axis-label">{[chartPeak, chartPeak / 2, 0][i]}</text>}</g>)}
-            {buckets.map(({ blocked, total }, i) => { const blockedHeight = blocked / chartPeak * 110, totalHeight = total / chartPeak * 110, x = 40 + i * 16.1; return <Tooltip key={i} withArrow multiline w={220} classNames={{ tooltip: 'security-chart-tooltip' }} events={{ hover: true, focus: true, touch: true }} label={<div className="security-chart-tooltip-content"><div className="security-chart-tooltip-time">{bucketTime.format(bucketStart + i * bucketStep)} – {bucketTime.format(bucketStart + (i + 1) * bucketStep)}</div><div><span>Blocked</span><strong>{blocked.toLocaleString()}</strong></div><div><span>Total inspected</span><strong>{total.toLocaleString()}</strong></div></div>}><g tabIndex={0} aria-label={`${blocked} blocked of ${total} inspected requests`}><rect x={x} y={150 - totalHeight} height={totalHeight} width="9" rx="3" fill="#38b89a" /><rect x={x} y={150 - blockedHeight} height={blockedHeight} width="9" rx="3" fill="#e7af55" /><rect x={x - 2} y={150 - Math.max(totalHeight, 16)} height={Math.max(totalHeight, 16)} width="13" fill="transparent" /></g></Tooltip>; })}
-            <text x="36" y="181" className="logs-axis-label">{period === 'today' ? '00:00' : periodLabel}</text><text x="600" y="181" className="logs-axis-label">Now</text>
-          </svg>
-        </Paper>
-        <Paper withBorder className="logs-surface"><div className="logs-panel-heading"><h2>What we stopped</h2><Help label="Detection sources">WAF inspects requests. Behavior identifies repeated abuse. Reputation uses known malicious IP decisions.</Help></div><div className="security-breakdown">{[['WAF rules', 64], ['Behavioral detection', 25], ['IP reputation', 11], ...(!preview && figures?.counts.sources.Availability ? [['Engine unavailable', 0]] : [])].map(([label, percent], index) => <div key={label}><div><span>{label}</span><strong>{loading ? '—' : blockedBySource[index].toLocaleString()}</strong></div><div className="security-bar"><span style={{ width: `${preview ? percent : blocked ? blockedBySource[index] / blocked * 100 : 0}%` }} /></div></div>)}</div></Paper>
+      <div className="security-rules">
+        <span>{data.error ? 'Rules need attention' : data.updated ? `Rules updated ${ago(data.updated)}` : 'Rules installed'}</span>
+        <small title={data.updated ? formatDateTime(data.updated) : undefined}>{saved.updates ? 'Automatic updates daily' : 'Automatic updates paused'}</small>
       </div>
-      <Paper withBorder className="logs-surface logs-events"><div className="logs-panel-heading"><h2>Recent decisions</h2><Badge color="gray" variant="light">{loading ? '—' : `${visible.length} of ${decisions.length} addresses`}</Badge>
-          {Object.keys(decisionFilters).length > 0 && <Button className="secondary logs-clear-filters" color="red" onClick={() => setDecisionFilters({})}>Clear filters</Button>}</div>
-        <Table.ScrollContainer minWidth={850}><Table className="logs-table" verticalSpacing="md"><Table.Thead><Table.Tr>{decisionColumns.map((column) => <Table.Th key={column[0]}>{loading ? column[1] : <ColumnFilter column={column} options={[...new Set(decisions.map((d) => decisionFilterValue(d, column[0], preview)).filter(Boolean))]} filter={decisionFilters[column[0]]} onChange={(filter) => setDecisionFilters((old) => {
-          const next = { ...old }; if (filter) next[column[0]] = filter; else delete next[column[0]]; return next;
-        })} />}</Table.Th>)}<Table.Th /></Table.Tr></Table.Thead><Table.Tbody>{loading ? (skeleton && <LogTableSkeleton fields={[...decisionColumns.map(([field]) => field), 'details']} />) : visible.map((d) => <Table.Tr key={d.id}>
-          <Table.Td><button className="logs-ip-filter" onClick={() => setDialog({ kind: 'detail', decision: d })}><code>{d.ip}</code></button><div className="logs-caption">{preview ? `${d.age} min ago` : formatDateTime(d.time)}</div></Table.Td>
-          <Table.Td><strong>{d.reason}</strong><div className="logs-caption">{d.host}</div></Table.Td><Table.Td>{d.engine}</Table.Td><Table.Td><Badge color={d.banned ? 'red' : d.action === 'Blocked' ? 'orange' : d.action === 'Allowed' ? 'teal' : 'gray'} variant="light">{decisionAction(d)}</Badge></Table.Td><Table.Td>{d.requests}</Table.Td><Table.Td>{expiry(d)}</Table.Td><Table.Td><Button className="secondary small" onClick={() => setDialog({ kind: 'detail', decision: d })}>Details</Button></Table.Td>
-        </Table.Tr>)}{!loading && !visible.length && <Table.Tr><Table.Td colSpan={7}>No decisions match these filters.</Table.Td></Table.Tr>}</Table.Tbody></Table></Table.ScrollContainer>
+      <div className="security-health-actions">
+        <Button className="secondary small" disabled={busy || data.updating} onClick={() => perform(async () => { await api('/security/update', { method: 'POST' }); await load(); report('Rule update requested'); })}><RefreshCw size={14} />Check for updates</Button>
+        <a href="https://docs.crowdsec.net/docs/appsec/intro/" target="_blank" rel="noreferrer">CrowdSec guide <ArrowUpRight size={14} /></a>
+      </div>
+    </Paper>}
+    <div className="security-toolbar">
+      <div className="filter-tabs" aria-label="Security views">{[['overview', 'Overview'], ['alerts', 'Alerts'], ['protection', 'Protection'], ['exceptions', 'Allowed addresses'], ['audit', 'Audit logs']].map(([value, label]) => <Button key={value} aria-pressed={tab === value} onClick={() => setTab(value)}>{label}</Button>)}</div>
+      {tab === 'overview' && <PeriodPicker label="Security period" periods={logPeriods} value={period} onChange={setPeriod} />}
+    </div>
+    {tab === 'overview' && loading && !error && <ListSkeleton rows={5} label="Loading security overview" />}
+    {tab === 'overview' && !loading && <div className={`security-overview${stale ? ' is-stale' : ''}`}>
+      <Paper withBorder className="panel overview">
+        <div className="stats">
+          <div><span>Blocked requests</span><strong>{number(counts.blocked)}</strong><small>{percent(counts.blocked, counts.inspected)} of inspected HTTP requests</small></div>
+          <div><span>Detected threats</span><strong>{number(counts.detected)}</strong><small>Includes blocked and monitor-only matches</small></div>
+          <div><span>Active banned IPs</span><strong>{number(data.activeBans)}</strong><small>{number(figures.observedBans)} seen this period</small></div>
+          <div><span>Inspected requests</span><strong>{number(counts.inspected)}</strong><small>HTTP traffic across protected services</small></div>
+        </div>
+        <div className="security-split">
+          <div>
+            <div className="chart-title"><h2>Over time</h2><Help label="About blocked requests">Each column is one slot of the period. Blocked and inspected requests have separate scales, so a small share of blocked traffic stays visible.</Help></div>
+            <BlockedChart buckets={buckets} from={Date.parse(bounds.from)} to={Date.parse(bounds.to)} />
+          </div>
+          <div>
+            <div className="chart-title"><h2>What we stopped</h2><Help label="Detection sources">WAF inspects requests. Behavior identifies repeated abuse. Reputation uses known malicious IP decisions. Select one to list its sources.</Help></div>
+            <div className="engine-list">
+              {engines.filter(([key]) => key !== 'Availability' || counts.sources[key]).map(([key, label]) => {
+                const value = counts.sources[key] ?? 0, active = decisionFilters.engine?.value?.[0] === key;
+                return (
+                  <button type="button" key={key} aria-pressed={active} onClick={() => setDecisionFilters((old) => {
+                    const { engine: _engine, ...rest } = old;
+                    return active ? rest : { ...rest, engine: { op: 'in', value: [key] } };
+                  })}>
+                    <span>{label}<b>{number(value)}</b></span>
+                    <i className="volume"><i style={{ width: `${stoppedTotal ? value / stoppedTotal * 100 : 0}%` }} /></i>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
       </Paper>
-      <Paper withBorder className="logs-surface security-updates"><div><h3>{loading ? 'Rule updates' : !preview && data.error ? 'Rules need attention' : !preview && !data.updated ? 'Rules installed' : 'Rules are up to date'}</h3><p>{loading ? 'Status not loaded yet.' : `Last successful update ${preview ? formatDateTime(updated) : data.updated ? formatDateTime(data.updated) : 'Not yet checked'} · ${saved.updates ? 'Automatic updates daily' : 'Automatic updates paused'}`}</p></div><Button className="secondary" disabled={loading || busy || (!preview && data.updating)} onClick={() => perform(async () => { if (preview) setUpdated(Date.now()); else { await api('/security/update', { method: 'POST' }); await load(); } report('Rule update requested'); })}><RefreshCw size={15} />Check for updates</Button></Paper>
+      {targets.length > 0 && <Paper withBorder className="panel">
+        <div className="panel-head"><h2>Where they aimed</h2><span className="muted">{periodLabel}</span></div>
+        <div className="targets">
+          <div className="targets-head" aria-hidden="true"><span>Service</span><span>Blocked</span><span /><span>Detected only</span><span>Inspected</span></div>
+          {targets.map((t) => (
+            <div key={t.service}>
+              <span>{names.get(t.service) ?? 'Previous route'}</span>
+              <span><b>{number(t.blocked)}</b> <small>{percent(t.blocked, t.inspected)}</small></span>
+              <i className="volume"><i style={{ width: `${t.blocked / Math.max(1, targets[0].blocked) * 100}%` }} /></i>
+              <span>{number(t.detected)}</span>
+              <span className="muted">{number(t.inspected)}</span>
+            </div>
+          ))}
+        </div>
+      </Paper>}
+      <Sources decisions={decisions} filters={decisionFilters} setFilters={setDecisionFilters} query={query} setQuery={setQuery} onOpen={(ip) => setDialog({ kind: 'source', ip })} />
     </div>}
-    {tab === 'alerts' && filterTarget && <Monitoring key="alerts" state={state} view="alert" toolbarTarget={filterTarget} serviceFilter />}
-    {tab === 'audit' && filterTarget && <Monitoring key="audit" state={state} audit toolbarTarget={filterTarget} serviceFilter />}
+    {tab === 'alerts' && <Monitoring key="alerts" state={state} view="alert" serviceFilter />}
+    {tab === 'audit' && <Monitoring key="audit" state={state} audit serviceFilter />}
     {tab === 'protection' && !loading && <form onSubmit={(e) => { e.preventDefault(); perform(async () => { await persist(policy); report('Protection settings saved'); }); }}>
-      <div className="security-settings-grid"><Paper withBorder className="logs-surface"><Stack gap="xl"><div><h2>Protection policy</h2><p>Choose how suspicious HTTP traffic is handled.</p></div>
+      <div className="security-settings-grid"><Paper withBorder className="panel"><Stack gap="xl"><div><h2>Protection policy</h2><p>Choose how suspicious HTTP traffic is handled.</p></div>
         <Select label="Default protection" description="Applies to HTTP services unless overridden below." value={policy.mode} onChange={(value) => change('mode', value)} allowDeselect={false} data={modes} />
         {policy.mode !== 'block' && <Alert color="yellow">{policy.mode === 'monitor' ? 'Monitor only records IP reputation and behavioral threats. AppSec inspection is skipped because CrowdSec AppSec can issue IP bans.' : 'Off stops inspection and blocking for services using the default policy.'}</Alert>}
         <Select label="IP ban duration" description="Default for locally detected behavioral abuse. Reputation decisions keep their upstream expiry." value={policy.duration} onChange={(value) => change('duration', value)} allowDeselect={false} data={[{ value: '1h', label: '1 hour' }, { value: '4h', label: '4 hours' }, { value: '24h', label: '24 hours' }]} />
         <Select label="If the security engine is unavailable" description="Choose between service availability and strict enforcement." value={policy.failure} onChange={(value) => change('failure', value)} allowDeselect={false} data={[{ value: 'allow', label: 'Allow requests and raise an alert' }, { value: 'deny', label: 'Deny requests until the engine recovers' }]} />
-      </Stack></Paper><Paper withBorder className="logs-surface"><Stack gap="xl"><div><h2>Detection & updates</h2><p>Use maintained CrowdSec rules and reputation data.</p></div>
+      </Stack></Paper><Paper withBorder className="panel"><Stack gap="xl"><div><h2>Detection & updates</h2><p>Use maintained CrowdSec rules and reputation data.</p></div>
         {[['waf', 'Web application firewall', 'Inspect paths, query strings, headers, and supported request bodies for exploits.'], ['behavior', 'Behavioral detection', 'Detect scanning, repeated failures, and abusive request patterns.'], ['reputation', 'Community IP reputation', 'Apply CrowdSec decisions for known malicious IP addresses.'], ['updates', 'Automatic rule updates', 'Check daily, apply new rules, and alert if an update fails.']].map(([key, label, description]) => <Switch key={key} label={label} description={description} checked={policy[key]} onChange={(e) => change(key, e.currentTarget.checked)} />)}
         <div><h3>WAF compatibility exceptions</h3><p>Allow these application methods for their specific endpoints. Other WAF checks still apply.</p>
-          {[['socketIo', 'Socket.IO plain text requests', 'Skip CRS rule 920420 for plain text POSTs to /socket.io/.'], ['cs2AdminConfigPut', 'CS2 panel config update', 'Skip only CRS method rule 911100 for PUT to cs2.krychlic.com/api/skins/admin/config. Other WAF rules still inspect the request.'], ['immichMethods', 'Immich API methods', 'Skip only CRS method rule 911100 for PUT, PATCH, and DELETE on immich.krychlic.com. Other WAF rules still inspect the request.']].map(([key, label, description]) => <Switch key={key} label={label} description={description} checked={policy.appsecExceptions?.[key] ?? true} onChange={(e) => change('appsecExceptions', { ...policy.appsecExceptions, [key]: e.currentTarget.checked })} />)}
+          {[['socketIo', 'Socket.IO plain text requests', 'Skip CRS rule 920420 for plain text POSTs to /socket.io/.'], ['cs2AdminConfigPut', 'CS2 panel config update', 'Skip only CRS method rule 911100 for PUT to cs2.krychlic.com/api/skins/admin/config. Other WAF rules still inspect the request.'], ['immichMethods', 'Immich API methods', 'Skip only CRS method rule 911100 for PUT, PATCH, and DELETE on immich.krychlic.com. Other WAF rules still inspect the request.']].map(([key, label, description]) => <Switch key={key} mt="md" label={label} description={description} checked={policy.appsecExceptions?.[key] ?? true} onChange={(e) => change('appsecExceptions', { ...policy.appsecExceptions, [key]: e.currentTarget.checked })} />)}
         </div>
       </Stack></Paper></div>
-      <Paper withBorder className="logs-surface security-route-policy"><div className="logs-panel-heading"><h2>Service overrides</h2><Help label="About service overrides">Use monitor only while tuning IP reputation and behavioral rules. AppSec inspection is skipped in monitor and off modes because CrowdSec AppSec can create IP bans. Off also skips all other inspection for that service.</Help></div><p>Temporarily relax a service without changing protection everywhere else.</p>
-        {[...state.routes.filter((r) => ['http', 'static', 'redirect'].includes(r.kind)), { id: 'catch-all', name: 'Unmatched hosts', hostname: 'Default and wildcard catch-all' }].map((r) => <div className="security-policy-row" key={r.id}><div><h3>{r.name}</h3><span className="logs-caption">{r.hostname}</span></div><Select aria-label={`${r.name} protection`} value={policy.routes[r.id] ?? 'inherit'} onChange={(value) => change('routes', { ...policy.routes, [r.id]: value })} allowDeselect={false} data={[{ value: 'inherit', label: 'Use default' }, ...modes]} /></div>)}
-      </Paper><Group className="security-save" justify="flex-end"><span className="logs-caption" role="status">{dirty ? 'Unsaved changes' : 'All changes saved'}</span><Button className="secondary" disabled={!dirty || busy} onClick={() => setDraft(null)}>Discard</Button><Button className="primary" type="submit" disabled={!dirty || busy}>Save protection</Button></Group>
+      <Paper withBorder className="panel security-route-policy"><div className="panel-head"><h2>Service overrides</h2><Help label="About service overrides">Use monitor only while tuning IP reputation and behavioral rules. AppSec inspection is skipped in monitor and off modes because CrowdSec AppSec can create IP bans. Off also skips all other inspection for that service.</Help></div><p>Temporarily relax a service without changing protection everywhere else.</p>
+        {[...state.routes.filter((r) => ['http', 'static', 'redirect'].includes(r.kind)), { id: 'catch-all', name: 'Unmatched hosts', hostname: 'Default and wildcard catch-all' }].map((r) => <div className="security-policy-row" key={r.id}><div><h3>{r.name}</h3><span className="muted">{r.hostname}</span></div><Select aria-label={`${r.name} protection`} value={policy.routes[r.id] ?? 'inherit'} onChange={(value) => change('routes', { ...policy.routes, [r.id]: value })} allowDeselect={false} data={[{ value: 'inherit', label: 'Use default' }, ...modes]} /></div>)}
+      </Paper><Group className="security-save" justify="flex-end"><span className="muted" role="status">{dirty ? 'Unsaved changes' : 'All changes saved'}</span><Button className="secondary" disabled={!dirty || busy} onClick={() => setDraft(null)}>Discard</Button><Button className="primary" type="submit" disabled={!dirty || busy}>Save protection</Button></Group>
     </form>}
-    {tab === 'exceptions' && !loading && <Paper withBorder className="logs-surface logs-events"><div className="logs-panel-heading"><h2>Allowed addresses</h2><Button className="primary" onClick={() => openException()}><Plus size={16} />Allow address</Button></div><p>Trusted addresses bypass WAF and IP blocking across HTTP services. Allow only addresses you control.</p>
-      {exceptions.map((item) => <div className="security-policy-row" key={item.id}><div><h3><code>{item.ip}</code></h3><p>{item.note || 'No note'} · {item.scope}</p></div><Button className="icon-button" aria-label={`Remove ${item.ip}`} onClick={() => setDialog({ kind: 'remove', exception: item })}><Trash2 size={16} /></Button></div>)}{!exceptions.length && <p>No allowed addresses. All clients follow the protection policy.</p>}
+    {tab === 'exceptions' && !loading && <Paper withBorder className="panel"><div className="panel-head"><h2>Allowed addresses</h2><Button className="primary" onClick={() => setDialog({ kind: 'allow' })}><Plus size={16} />Allow address</Button></div><p>Trusted addresses bypass WAF and IP blocking across HTTP services. Allow only addresses you control.</p>
+      {exceptions.map((item) => <div className="security-policy-row" key={item.ip}><div><h3><code>{item.ip}</code></h3><p>{item.note || 'No note'} · All HTTP services</p></div><Button className="icon-button" aria-label={`Remove ${item.ip}`} onClick={() => setDialog({ kind: 'remove', ip: item.ip })}><Trash2 size={16} /></Button></div>)}{!exceptions.length && <p>No allowed addresses. All clients follow the protection policy.</p>}
     </Paper>}
-    {dialog?.kind === 'exception' && <Modal title="Allow address" onClose={() => setDialog(null)}><form onSubmit={addException}><Stack gap="lg"><TextInput autoFocus label="IP address" placeholder="192.0.2.18" value={address} onChange={(e) => setAddress(e.currentTarget.value)} error={formError} required /><Textarea label="Note" placeholder="Why is this address trusted?" value={note} onChange={(e) => setNote(e.currentTarget.value)} /><Alert color="yellow">This address will bypass all HTTP protection. Any current ban will be removed.</Alert><Group justify="flex-end"><Button className="secondary" onClick={() => setDialog(null)}>Cancel</Button><Button className="primary" type="submit">Allow address</Button></Group></Stack></form></Modal>}
-    {dialog?.kind === 'remove' && <Modal title="Remove allowed address" onClose={() => setDialog(null)}><p><code>{dialog.exception.ip}</code> will be inspected and may be blocked by the protection policy.</p><Group justify="flex-end"><Button className="secondary" onClick={() => setDialog(null)}>Cancel</Button><Button className="primary" disabled={busy} onClick={() => perform(() => removeException(dialog.exception))}>Remove address</Button></Group></Modal>}
-    {dialog?.kind === 'detail' && (() => {
-      const decision = dialog.decision, explanation = explainDecision(decision);
-      return <Modal title="Security decision" size="min(760px, calc(100vw - 32px))" onClose={() => setDialog(null)}>
-        <Badge variant="light" color={decision.banned ? 'red' : decision.action === 'Blocked' ? 'orange' : 'gray'}>
-          {decision.banned ? 'IP ban active' : decision.action === 'Blocked' ? 'Request blocked' : decision.action === 'Released' ? 'Ban removed' : decision.action}
-        </Badge>
-        <dl className="security-detail">{[
-          ['Source', decision.ip], ['Threat', explanation.threat], ['Rule', explanation.rule], ['Service', decision.host],
-          ['Request', `${decision.method || 'Request'} ${decision.path}`],
-          ['Enforcement', decision.banned ? 'Active IP ban · requests stopped at the edge' : decision.action === 'Blocked' ? 'This request received HTTP 403 at the edge' : 'Request allowed'],
-          ['Blocked requests', decision.requests], ['Expires', expiry(decision)],
-        ].map(([key, value]) => <div key={key}><dt>{key}</dt><dd>{value}</dd></div>)}</dl>
-        {explanation.detail && <p>{explanation.detail}</p>}
-        <p><a href={explanation.link} target="_blank" rel="noreferrer">{explanation.linkLabel} <ArrowUpRight size={14} /></a>
-          {explanation.secondaryLink && <> · <a href={explanation.secondaryLink} target="_blank" rel="noreferrer">{explanation.secondaryLinkLabel} <ArrowUpRight size={14} /></a></>}
-        </p>
-        {decision.banned && <p>Removing a ban lets this address retry. New malicious requests can trigger another block.</p>}
-        <Group justify="flex-end"><Button className="secondary" onClick={() => openException(decision.ip)}>Allow address</Button>
-          {decision.banned && <Button className="primary" disabled={busy} onClick={() => perform(() => release(decision))}>Remove ban</Button>}
-        </Group>
-      </Modal>;
-    })()}
+    {source && <SourceDrawer source={source} allowed={exceptions.some((e) => e.ip === source.ip)} busy={busy} onClose={() => setDialog(null)}
+      onAllow={() => setDialog({ kind: 'allow', ip: source.ip })}
+      onRelease={() => perform(async () => { await releaseBan(source.ip); await load(); setDialog(null); report('IP ban removed'); })} />}
+    {dialog?.kind === 'allow' && <AllowDialog address={dialog.ip} onClose={() => setDialog(null)} onAllow={async (ip, note) => {
+      if (exceptions.some((item) => item.ip === ip)) return 'This address is already allowed.';
+      await allowAddress(saved, ip, note);
+      setDraft(null); await load(); report('Address allowed');
+    }} />}
+    {dialog?.kind === 'remove' && <Modal title="Remove allowed address" onClose={() => setDialog(null)}><p><code>{dialog.ip}</code> will be inspected and may be blocked by the protection policy.</p><Group justify="flex-end"><Button className="secondary" onClick={() => setDialog(null)}>Cancel</Button><Button className="primary" disabled={busy} onClick={() => perform(async () => { await persist({ ...saved, exceptions: exceptions.filter((e) => e.ip !== dialog.ip) }); setDialog(null); report('Allowed address removed'); })}>Remove address</Button></Group></Modal>}
   </section>;
 }

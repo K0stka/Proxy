@@ -2,7 +2,7 @@ import { samePorts } from '../shared/ports.js';
 import http from 'node:http';
 import { gzip, brotliCompress, constants as zlib } from 'node:zlib';
 import { promisify } from 'node:util';
-import { readFile, mkdir, writeFile, rename } from 'node:fs/promises';
+import { readFile, mkdir, writeFile, rename, statfs } from 'node:fs/promises';
 import { join, resolve, extname, sep } from 'node:path';
 import { randomUUID, randomBytes } from 'node:crypto';
 import { Auth } from './auth.js';
@@ -97,7 +97,9 @@ export function createApp({
     return next;
   };
   const edge = (path, options) => edgeRequest(edgeSocket, path, options);
-  const discord = new DiscordAlerts({ store, archive, edge, routes: () => store.snapshot().routes, origin: policy.origin, request: notificationRequest });
+  const discord = new DiscordAlerts({ store, archive, edge, routes: () => store.snapshot().routes, origin: policy.origin, request: notificationRequest,
+    certificates: () => certStatus(), failureMode: () => policy.security?.failure,
+    disk: async () => { const fs = await statfs(stateDir); return fs.bavail * fs.bsize; } });
   const notificationTimer = setInterval(() => activeController().then(async (active) => {
     if (!active) return;
     await discord.checkEdge();

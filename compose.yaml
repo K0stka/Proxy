@@ -163,6 +163,8 @@ services:
     healthcheck:
       test: [CMD, cscli, lapi, status]
       interval: 30s
+      start_period: 60s
+      start_interval: 2s
       timeout: 10s
       retries: 3
 

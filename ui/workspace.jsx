@@ -1,5 +1,5 @@
 import { Button } from './controls.jsx';
-import { Alert, Paper, NavLink, Menu, Switch, Tooltip } from '@mantine/core';
+import { ActionIcon, Alert, Paper, NavLink, Menu, Switch, Tooltip } from '@mantine/core';
 import React, { useState, useEffect, useRef } from 'react';
 import {
   Waypoints,
@@ -18,6 +18,7 @@ import {
   CornerUpRight,
   Activity,
   ShieldCheck,
+  ExternalLink,
 } from 'lucide-react';
 import { api } from './api.js';
 import { useToast } from './toasts.jsx';
@@ -217,6 +218,11 @@ export default function Workspace({ onLogout, ready = true }) {
           <main className={page === 'Settings' ? 'settings-main' : undefined}>
             <div className="page-heading">
               <h1>{page}</h1>
+              {page === 'Routes' && routes.length > 0 && (
+                <span className="heading-summary">
+                  {routes.filter((r) => r.published).length} of {routes.length} enabled
+                </span>
+              )}
               {page === 'Routes' && (
                 <div className="routes-toolbar">
                   <div className="filter-tabs" aria-label="Route filter">
@@ -234,6 +240,7 @@ export default function Workspace({ onLogout, ready = true }) {
                         onClick={() => setFilter(value)}
                       >
                         {label}
+                        <small className="tab-count">{routes.filter((r) => value === 'all' || r.kind === value).length}</small>
                       </Button>
                     ))}
                   </div>
@@ -363,6 +370,14 @@ export default function Workspace({ onLogout, ready = true }) {
                               onChange={() => action(route, route.published ? 'disable' : 'publish')}
                             />
                             <div className="route-actions">
+                              {route.published && route.hostname && !forwarding && (
+                                <Tooltip label={`Open ${route.hostname}`}>
+                                  <ActionIcon variant="subtle" size="lg" component="a" href={`https://${route.hostname}`}
+                                    target="_blank" rel="noreferrer" aria-label={`Open ${route.name}`}>
+                                    <ExternalLink size={17} />
+                                  </ActionIcon>
+                                </Tooltip>
+                              )}
                               <Tooltip label="Edit proxy">
                                 <Button
                                   className="icon-button"

@@ -217,11 +217,22 @@ export class LogStore {
         for (const key of ['count', 'requests', 'alerts', 'success', 'clientErrors', 'serverErrors']) sum[key] += bucket[key] ?? 0;
         return sum;
       }, { count: 0, requests: 0, alerts: 0, success: 0, clientErrors: 0, serverErrors: 0 });
-      const serviceBreakdown = query(`SELECT service,
+      // Each service also gets its requests and errors per chart bucket, for its trend line.
+      const services = new Map();
+      for (const row of query(`SELECT service, CAST((CAST(strftime('%s',time) AS INTEGER)*1000-?)/? AS INTEGER) AS bucket,
+        SUM(${n}) AS requests,
         SUM(${n}*(${status}<400)) AS success,
         SUM(${n}*(${status} BETWEEN 400 AND 499)) AS clientErrors,
         SUM(${n}*(${status}>=500)) AS serverErrors
-        ${where} AND kind='traffic'${filter.sql} GROUP BY service`).all(...table, ...bounds, ...filter.values);
+        ${where} AND kind='traffic'${filter.sql} GROUP BY service, bucket`).all(...table, start, step, ...bounds, ...filter.values)) {
+        let item = services.get(row.service);
+        if (!item) services.set(row.service, item = { service: row.service, success: 0, clientErrors: 0, serverErrors: 0,
+          series: buckets.map(() => [0, 0]) });
+        for (const key of ['success', 'clientErrors', 'serverErrors']) item[key] += row[key] ?? 0;
+        const point = item.series[row.bucket];
+        if (point) { point[0] += row.requests; point[1] += (row.clientErrors ?? 0) + (row.serverErrors ?? 0); }
+      }
+      const serviceBreakdown = [...services.values()];
       const choiceFields = ['event', 'action', 'suspicious', 'method', 'status', 'severity', 'role'];
       const optionalFields = ['generation', 'role', 'details', 'severity', 'source', 'method', 'url', 'status', 'action'];
       const has = (field) => rolled && presence[field] ? `present&${presence[field]}` : `COALESCE(CAST(${column[field]} AS TEXT),'')!=''`;
@@ -247,10 +258,16 @@ export class LogStore {
       const table = cells?.values ?? [], bounds = cells ? [] : [from, to];
       const query = (sql) => this.db.prepare(`${cells?.sql ?? ''} ${sql}`);
       const rows = query(`SELECT ${column.action} AS action,
-        ${column.engine} AS engine, SUM(${column.n}) AS count ${where} GROUP BY 1,2`).all(...table, ...bounds);
+        ${column.engine} AS engine, service, SUM(${column.n}) AS count ${where} GROUP BY 1,2,3`).all(...table, ...bounds);
+      const targets = new Map();
       const counts = { blocked: 0, detected: 0, inspected: 0, sources: { WAF: 0, Behavior: 0, Reputation: 0, Availability: 0 } };
       for (const row of rows) {
         counts.inspected += row.count;
+        let target = targets.get(row.service);
+        if (!target) targets.set(row.service, target = { service: row.service, inspected: 0, blocked: 0, detected: 0 });
+        target.inspected += row.count;
+        if (row.action === 'Blocked') target.blocked += row.count;
+        if (row.action === 'Detected' && row.engine !== 'Availability') target.detected += row.count;
         if (row.engine !== 'Availability' && ['Blocked', 'Detected'].includes(row.action)) counts.detected += row.count;
         if (row.action === 'Blocked') { counts.blocked += row.count; counts.sources[row.engine] = row.count + (counts.sources[row.engine] ?? 0); }
       }
@@ -273,7 +290,7 @@ export class LogStore {
             reason: d.securityReason || 'CrowdSec match', rule: d.securityReason || 'CrowdSec match',
             host, path: d.url ?? '', requests: row.requests, time: row.time };
         });
-      return { counts, buckets, decisions };
+      return { counts, buckets, decisions, services: [...targets.values()] };
     });
   }
   // Keeps the statements of one report consistent while other generations write.

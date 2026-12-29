@@ -3,7 +3,7 @@ import { mkdir, cp, readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { createApp } from '../server/app.js';
 import { Store } from '../server/store.js';
-import { LogStore, logQuery } from '../shared/log-store.js';
+import { LogStore, logQuery, logBounds } from '../shared/log-store.js';
 import { Monitor } from '../shared/monitor.js';
 import { effectivePolicy, defaultSettings, routeSchema, snapshotHash, policyHash, settingsFromPolicy } from '../shared/model.js';
 
@@ -55,6 +55,17 @@ for (const sample of [
 ]) if (!archive.history({ kind: 'alert', source: sample.source }).events.length)
   archive.append({ type: 'alert', time: new Date().toISOString(), service: 'catch-all', severity: 'warning', protocol: 'http', status: 403, method: 'GET', url: 'https://unknown.example.net/.env', ...sample });
 const monitor = new Monitor({ archive });
+// Security decisions come from inspected traffic, so seed a few attacking addresses once.
+if (!archive.securitySummary({}).decisions.length) [
+  ['WAF', 'anomaly score block: rce: 10, anomaly: 10,', '/?exec=whoami'], ['Behavior', 'crowdsecurity/http-probing', '/wp-login.php'],
+  ['Reputation', 'Community reputation decision', '/login'], ['WAF', 'CrowdSec application security rule', '/.env'],
+].forEach(([engine, reason, path], k) => {
+  for (let i = 0; i < 40 - k * 8; i++) archive.append({ type: 'traffic', time: new Date(Date.now() - (k * 9 + i) * 60000).toISOString(),
+    service: routes[k % 2].id, protocol: 'http', status: 403, source: `198.51.100.${24 + k * 17}`, method: 'GET', url: `https://${routes[k % 2].hostname}${path}`,
+    severity: 'warning', event: 'Request / session completed', securityInspected: true, securityAction: 'Blocked', securityEngine: engine, securityReason: reason });
+});
+archive.flush();
+const released = new Set(), bannedSources = ['198.51.100.41'];
 const applied = () => ({ available: true, hash: snapshotHash(store.snapshot()), policyHash: policyHash(policy),
   readyDomains: ['example.net'], wildcardDomains: ['example.net'], routes: store.snapshot().routes.filter((r) => r.published).map((r) => r.id) });
 await writeFile(join(directory, 'example.net.json'), JSON.stringify({ ready: true, staging: false, subdomains: true,
@@ -70,6 +81,17 @@ const app = createApp({ policy, store, stateDir: directory, distDir: dist, devel
   edgeRequest: async (_socket, path, options) => {
     const url = new URL(path, origin);
     if (url.pathname === '/status') return applied();
+    if (url.pathname === '/security') {
+      const summary = archive.securitySummary(logBounds(url.searchParams)), allowed = policy.security.exceptions.map((item) => item.ip);
+      return { ...summary, policy: policy.security, available: true, updated: new Date(Date.now() - 19 * 60000).toISOString(),
+        activeBans: bannedSources.filter((ip) => !released.has(ip)).length, observedBans: bannedSources.filter((ip) => !released.has(ip)).length,
+        decisions: summary.decisions.map((d) => {
+          const banned = bannedSources.includes(d.ip) && !released.has(d.ip);
+          return { ...d, banned, expires: banned ? '3h0m0s' : null,
+            action: allowed.includes(d.ip) ? 'Allowed' : released.has(d.ip) ? 'Ban removed' : d.action };
+        }) };
+    }
+    if (url.pathname === '/security/release') { released.add(options.body.ip); return { ok: true }; }
     if (url.pathname === '/monitoring') return monitor.snapshot();
     if (url.pathname === '/logs') return archive.history(logQuery(url.searchParams));
     if (url.pathname === '/log-summary') return archive.summary(logQuery(url.searchParams));

@@ -10,19 +10,24 @@ const botToken = 'test_token_'.repeat(6), recipientId = '710044411035254864', ch
 function fixture(t, request = async () => new Response(null, { status: 204 })) {
   const store = new Store(':memory:'), archive = new LogStore(':memory:');
   let now = Date.now();
-  const edgeEvents = [], calls = [];
-  const discord = new DiscordAlerts({ store, archive, now: () => now, routes: () => [], origin: 'https://proxy.example.net',
-    edge: async (path) => ({ events: edgeEvents.filter((e) => e.id > Number(new URL(path, 'http://edge').searchParams.get('after'))).slice(0, 100), latest: edgeEvents.at(-1)?.id ?? 0 }),
+  const calls = [], world = { up: true, health: { crowdsec: { available: true, error: null }, logError: null, backends: {} },
+    routes: [], certificates: [], free: 100 * 1024 ** 3 };
+  const discord = new DiscordAlerts({ store, archive, now: () => now, routes: () => world.routes, origin: 'https://proxy.example.net',
+    certificates: async () => world.certificates, disk: async () => world.free,
+    edge: async () => { if (!world.up) throw Error('down'); return { available: true, health: world.health }; },
     request: async (...args) => {
       calls.push(args);
       return args[0].endsWith('/users/@me/channels') ? Response.json({ id: channelId }) : request(...args);
     },
   });
   t.after(() => { archive.close(); store.close(); });
-  return { store, archive, discord, edgeEvents, calls, advance: (ms) => { now += ms; },
+  const tick = async (minutes = 0, instance = discord) => {
+    // Observe every minute, as sustained failures must be watched continuously.
+    for (let i = 0; i <= minutes; i++) { if (i) now += 60000; await instance.checkEdge(); await instance.tick(); }
+  };
+  return { store, archive, discord, world, tick, calls, advance: (ms) => { now += ms; }, now: () => now,
     messages: () => calls.filter(([url]) => url.endsWith('/messages')).map(([, options]) => JSON.parse(options.body)),
-    alert: (id, reason = 'Catch-all scanning', severity = 'error') => ({ id, type: 'alert', service: 'catch-all', event: reason,
-      time: new Date(now).toISOString(), source: '203.0.113.44', status: 404, protocol: 'http', severity }) };
+    alert: (event = 'auth.recovery') => ({ type: 'alert', service: 'management', event, severity: 'warning', time: new Date(now).toISOString() }) };
 }
 const enable = (f) => f.discord.save({ enabled: true, botToken, recipientId });
 
@@ -42,8 +47,7 @@ test('DM settings validate credentials and recipient; legacy webhooks stay disab
 
 test('settings redact credentials, skip history and send a mention-free test DM with bot authentication', async (t) => {
   const f = fixture(t);
-  f.edgeEvents.push(f.alert(1, 'Catch-all scanning', 'warning'));
-  f.archive.append(f.alert(0));
+  f.archive.append(f.alert());
   const status = await enable(f);
   assert(!JSON.stringify(status).includes(botToken));
   assert.equal(status.configured, true);
@@ -63,7 +67,7 @@ test('settings redact credentials, skip history and send a mention-free test DM 
     assert(!options.body.includes(botToken));
   }
   assert.deepEqual(f.messages()[0].allowed_mentions, { parse: [] });
-  assert.equal(f.messages()[0].content, 'Proxy: Discord DMs connected. New alerts will arrive here.');
+  assert.equal(f.messages()[0].content, 'Proxy: Discord DMs connected. You will only be messaged when something needs attention.');
   assert.equal(f.messages()[0].embeds, undefined);
   assert(!JSON.stringify(f.messages()).includes('<@'));
   await f.discord.save({ enabled: false });
@@ -72,87 +76,99 @@ test('settings redact credentials, skip history and send a mention-free test DM 
   assert.equal(f.discord.status().configured, false);
 });
 
-test('bursts are counted together and pending alerts survive recreation during the five-minute cooldown', async (t) => {
+test('CrowdSec blips stay quiet; a sustained outage pings once across restarts and then recovers', async (t) => {
   const f = fixture(t);
   await enable(f);
-  f.edgeEvents.push(f.alert(1, 'auth.recovery', 'warning'), f.alert(2, 'auth.recovery', 'warning'));
-  await f.discord.tick();
+  const down = () => { f.world.health.crowdsec = { available: false, error: 'CrowdSec is unavailable' }; };
+  const up = () => { f.world.health.crowdsec = { available: true, error: null }; };
+  for (let i = 0; i < 20; i++) { down(); await f.tick(3); up(); await f.tick(1); }
+  assert.equal(f.messages().length, 0);
+  down(); await f.tick(12);
   assert.equal(f.messages().length, 1);
-  assert.match(f.messages()[0].content, /^Proxy: Recovery code used ×2/);
-  assert.match(f.messages()[0].content, /Logs: https:\/\/proxy.example.net\/logs/);
-  f.advance(10000);
-  f.edgeEvents.push(f.alert(3, 'auth.recovery', 'warning'), { ...f.alert(4, 'auth.recovery', 'warning'), source: '203.0.113.45' });
-  f.archive.append({ ...f.alert(0, 'Repeated failed authentication operations'), service: 'management', protocol: undefined, status: undefined, source: null });
-  await f.discord.tick();
-  assert.equal(f.messages().length, 1);
-  assert.equal(f.store.get('discord-queue').cursors.edge, 4);
+  assert.match(f.messages()[0].content, /CrowdSec is down\*\*\nSince .*\nImpact: .*\nDo: .*\nhttps:\/\/proxy.example.net\/security/);
   const restarted = new DiscordAlerts(f.discord);
-  f.advance(290000);
-  await restarted.tick();
-  assert.equal(f.messages().length, 2);
-  const payload = f.messages()[1];
-  assert.match(payload.content, /^Proxy: 3 alerts\n/);
-  assert.match(payload.content, /• Recovery code used ×2/);
-  assert.match(payload.content, /203.0.113.45/);
-  assert.match(payload.content, /Repeated failed authentication operations/);
-  assert.equal(payload.embeds, undefined);
-  await restarted.tick();
-  assert.equal(f.messages().length, 2);
+  await f.tick(60, restarted);
+  assert.equal(f.messages().length, 1);
+  assert.equal(restarted.status().active[0].title, 'CrowdSec is down');
+  up(); await f.tick(2, restarted);
+  assert.equal(f.messages().length, 1);
+  await f.tick(5, restarted);
+  assert.match(f.messages()[1].content, /Recovered: CrowdSec is down/);
+  assert.deepEqual(restarted.status().active, []);
 });
 
-test('messages and pending state stay bounded under many distinct alerts', async (t) => {
+test('edge outages hold other conditions and unwatched time does not count', async (t) => {
   const f = fixture(t);
   await enable(f);
-  await f.discord.test();
-  for (let i = 1; i <= 100; i++) f.edgeEvents.push({ ...f.alert(i, 'auth.recovery', 'warning'), service: `service-${i}` });
-  await f.discord.tick();
-  const queue = f.store.get('discord-queue');
-  assert.equal(queue.groups.length, 20);
-  assert.equal(queue.overflow, 80);
-  f.advance(300000);
-  await f.discord.tick();
-  const payload = f.messages()[1];
-  assert.match(payload.content, /^Proxy: 100 alerts\n/);
-  assert.equal(payload.content.match(/^• /gm).length, 6);
-  assert.match(payload.content, /\+94 more in Logs/);
-  assert(payload.content.length <= 2000);
-  assert.equal(payload.embeds, undefined);
-  assert.equal(f.store.get('discord-queue').groups.length, 0);
+  f.world.health.crowdsec.available = false;
+  await f.tick(5);
+  f.advance(3600000);
+  await f.tick(5);
+  assert.equal(f.messages().length, 0);
+  f.world.up = false;
+  await f.tick(8);
+  assert.equal(f.messages().length, 1);
+  assert.match(f.messages()[0].content, /Edge is down/);
+  assert.doesNotMatch(f.messages()[0].content, /CrowdSec/);
 });
 
-test('rate limits retain queued counts, report sanitized failures and honor retry-after', async (t) => {
+test('services, certificates, disk and logs ping only when sustained and actionable', async (t) => {
+  const f = fixture(t);
+  await enable(f);
+  f.world.routes = [{ id: 'a', name: 'Photos' }, { id: 'b', name: 'Never worked' }];
+  f.world.health.backends = { a: true, b: false };
+  await f.tick();
+  f.world.health.backends = { a: false, b: false };
+  f.world.certificates = [{ name: 'fine.example', expires: new Date(f.now() + 40 * 86400000).toISOString() },
+    { name: 'old.example', expires: new Date(f.now() + 5 * 86400000).toISOString() }];
+  f.world.free = 1024 ** 3;
+  f.world.health.logError = 'Log persistence failed';
+  await f.tick(65);
+  const sent = f.messages().map((m) => m.content).join('\n');
+  for (const expected of [/Photos is unreachable/, /old\.example is not renewing/, /disk is almost full/, /Logs are not being saved/])
+    assert.match(sent, expected);
+  assert.doesNotMatch(sent, /Never worked|fine\.example/);
+  const count = f.messages().length;
+  f.world.routes = [];
+  await f.tick(10);
+  assert.equal(f.messages().length, count);
+});
+
+test('account events and update failures are sent; scanners and repeated failures are not', async (t) => {
+  const f = fixture(t);
+  await enable(f);
+  const operation = (event) => f.archive.append({ type: 'operation', service: 'management', event, time: new Date(f.now()).toISOString() });
+  const monitor = new Monitor({ archive: f.archive });
+  for (const event of ['auth.recovery', 'auth.device.completed', 'auth.passkey.removed']) monitor.audit({ event, status: 200 });
+  for (let i = 0; i < 30; i++) monitor.audit({ event: 'auth.login.completed', status: 401 });
+  f.archive.append(f.alert('Catch-all scanning'));
+  operation('deployment.update_failed');
+  await f.tick();
+  const { content } = f.messages()[0];
+  for (const expected of [/Recovery code used/, /New passkey device/, /Passkey removed/, /Security update failed/]) assert.match(content, expected);
+  assert.doesNotMatch(content, /scanning|failed authentication/i);
+  operation('deployment.update_failed');
+  await f.tick(3);
+  assert.equal(f.messages().length, 1);
+  operation('deployment.update_succeeded');
+  await f.tick(2);
+  assert.match(f.messages()[1].content, /Recovered: Security update failed/);
+});
+
+test('rate limits keep the message queued, honor retry-after and report sanitized failures', async (t) => {
   let fail = true;
   const f = fixture(t, async () => fail ? new Response(botToken, { status: 429, headers: { 'retry-after': '120' } }) : new Response(null, { status: 204 }));
   await enable(f);
-  f.edgeEvents.push(f.alert(1, 'auth.recovery', 'warning'));
+  f.archive.append(f.alert());
   await assert.rejects(f.discord.tick(), /HTTP 429/);
-  assert.equal(f.store.get('discord-queue').groups[0].count, 1);
   assert(!JSON.stringify(f.discord.status()).includes(botToken));
-  f.advance(60000);
-  f.edgeEvents.push(f.alert(2, 'auth.recovery', 'warning'));
+  f.advance(60000); fail = false;
   await f.discord.tick();
   assert.equal(f.messages().length, 1);
-  assert.equal(f.store.get('discord-queue').groups[0].count, 2);
-  f.advance(60001); fail = false;
+  f.advance(60001);
   await f.discord.tick();
   assert.equal(f.messages().length, 2);
-  assert.match(f.messages()[1].content, /^Proxy: Recovery code used ×2/);
   assert.equal(f.discord.status().error, null);
-});
-
-test('DM creation failures do not leak response bodies and retry pending alerts', async (t) => {
-  const f = fixture(t);
-  await enable(f);
-  const request = f.discord.request;
-  f.discord.request = async () => new Response(botToken, { status: 403 });
-  f.edgeEvents.push(f.alert(1, 'auth.recovery', 'warning'));
-  await assert.rejects(f.discord.tick(), /HTTP 403/);
-  assert(!JSON.stringify(f.discord.status()).includes(botToken));
-  assert.equal(f.discord.channel, null);
-  f.discord.request = request;
-  f.advance(60000);
-  await f.discord.tick();
-  assert.equal(f.messages().length, 1);
 });
 
 test('network errors and malformed DM channels are sanitized', async (t) => {
@@ -166,158 +182,6 @@ test('network errors and malformed DM channels are sanitized', async (t) => {
   await assert.rejects(f.discord.test(), /DM delivery failed/);
   assert.equal(f.discord.channel, null);
 });
-
-test('settings edits cannot bypass cooldowns and destination changes discard old pending alerts', async (t) => {
-  const f = fixture(t);
-  await enable(f);
-  await f.discord.test();
-  f.edgeEvents.push(f.alert(1, 'auth.recovery', 'warning'));
-  await f.discord.tick();
-  const cooldown = f.discord.status().nextAttempt;
-  await f.discord.save({ enabled: true, recipientId: '123456789012345678' });
-  assert.equal(f.discord.status().nextAttempt, cooldown);
-  assert.deepEqual(f.store.get('discord-queue').groups, []);
-  await assert.rejects(f.discord.test(), /cooling down/);
-  f.advance(300000);
-  await f.discord.test();
-  assert.equal(JSON.parse(f.calls.at(-2)[1].body).recipient_id, '123456789012345678');
-});
-
-test('only urgent account events and CrowdSec outages are sent to Discord', async (t) => {
-  const f = fixture(t);
-  await enable(f);
-  f.edgeEvents.push(
-    f.alert(1, 'Repeated server / upstream failures', 'error'),
-    f.alert(2, 'Repeated denied access', 'warning'),
-    { ...f.alert(3, 'Request / session completed', 'error'), securityEngine: 'Availability' },
-    f.alert(4, 'auth.recovery', 'warning'),
-    f.alert(5, 'auth.device.completed', 'warning'),
-    f.alert(6, 'Repeated failed authentication operations', 'warning'),
-    f.alert(7, 'CrowdSec is unavailable', 'warning'),
-    f.alert(8, 'CrowdSec recovered', 'info'),
-  );
-  await f.discord.tick();
-  const payload = f.messages()[0];
-  assert.match(payload.content, /^Proxy: 4 alerts\n/);
-  for (const event of ['Recovery code used', 'New device added', 'Repeated failed authentication operations', 'CrowdSec health check failed'])
-    assert(payload.content.includes(event));
-  assert(!payload.content.includes('Repeated server / upstream failures'));
-  assert(!payload.content.includes('Repeated denied access'));
-  assert(!payload.content.includes('Protection unavailable'));
-});
-
-test('edge outages preserve cursors, clear stale warnings on recovery, and still deliver control alerts', async (t) => {
-  const f = fixture(t);
-  await enable(f);
-  const edge = f.discord.edge;
-  f.edgeEvents.push(f.alert(1, 'auth.recovery', 'warning'));
-  f.discord.edge = async () => { throw new Error('Edge unavailable'); };
-  await f.discord.tick();
-  assert.equal(f.discord.status().error, 'Edge alerts unavailable; delivery will retry.');
-  assert.deepEqual(f.store.get('discord-queue').cursors, { control: 0, edge: 0 });
-  f.archive.append({ ...f.alert(0, 'Repeated failed authentication operations'), service: 'management' });
-  await f.discord.tick();
-  assert.equal(f.messages().length, 1);
-  assert.equal(f.discord.status().error, 'Edge alerts unavailable; delivery will retry.');
-  f.discord.edge = edge;
-  f.advance(300000);
-  await f.discord.tick();
-  assert.equal(f.store.get('discord-queue').cursors.edge, 1);
-  assert.equal(f.messages().length, 2);
-  assert.equal(f.discord.status().error, null);
-  const status = { lastSuccess: null, error: 'Discord returned HTTP 403.', nextAttempt: null };
-  f.store.set('discord-status', status);
-  await f.discord.tick();
-  assert.equal(f.discord.status().error, status.error);
-});
-
-test('routine CrowdSec recovery stays quiet', async (t) => {
-  const f = fixture(t);
-  await enable(f);
-  f.edgeEvents.push({ ...f.alert(1, 'CrowdSec recovered'), severity: 'info', service: 'management', protocol: undefined, status: undefined, source: null });
-  await f.discord.tick();
-  assert.equal(f.messages().length, 0);
-});
-
-test('one CrowdSec failure is readable in a notification and links to Security', async (t) => {
-  const f = fixture(t);
-  await enable(f);
-  f.edgeEvents.push({ ...f.alert(1, 'CrowdSec is unavailable'), service: 'management', source: null });
-  await f.discord.tick();
-  assert.equal(f.messages()[0].content,
-    'Proxy: CrowdSec health check failed\nSecurity: https://proxy.example.net/security');
-  assert.equal(f.messages()[0].embeds, undefined);
-});
-
-test('current CrowdSec events retain distinct ban, request-block and detection-only outcomes with rule links', async (t) => {
-  const f = fixture(t);
-  await enable(f);
-  const security = new Security({ archive: f.archive, monitor: new Monitor({ archive: f.archive }),
-    policy: () => ({ security: { exceptions: [] } }), enabled: true });
-  security.admin = async () => ({ available: true, decisions: [], alerts: [
-    { id: 1, scenario: 'crowdsecurity/http-probing', remediation: true, source: { ip: '203.0.113.1' } },
-    { id: 2, scenario: 'crowdsecurity/http-probing', remediation: false, source: { ip: '203.0.113.2' } },
-    { id: 3, scenario: 'anomaly score block: rce: 10, anomaly: 10,', kind: 'waf', source: { ip: '203.0.113.3' } },
-  ] });
-  await security.status();
-  await f.discord.tick();
-  assert.equal(f.messages().length, 0);
-});
-
-test('repeated per-request security availability warnings stay out of Discord', async (t) => {
-  const f = fixture(t);
-  await enable(f);
-  await f.discord.test();
-  for (let i = 1; i <= 20; i++) f.edgeEvents.push(f.alert(i, `Scan ${i}`, 'warning'));
-  await f.discord.tick();
-  const monitor = new Monitor({ archive: f.archive });
-  for (const securityAction of ['Blocked', 'Error']) {
-    monitor.securityFailureAt = null;
-    monitor.ingest(JSON.stringify({ protocol: 'http', service: 'catch-all', address: '203.0.113.7', status: '503',
-      bytes: '0', signal: 'none', securityInspected: true, securityAction,
-      securityEngine: 'Availability', securityReason: 'CrowdSec inspection unavailable' }));
-  }
-  await f.discord.tick();
-  const queue = f.store.get('discord-queue');
-  assert.equal(queue.groups.length, 0);
-  assert.equal(queue.overflow, 0);
-  f.advance(300000);
-  await f.discord.tick();
-  assert.equal(f.messages().length, 1);
-});
-
-test('plain-text DMs escape event formatting, omit untrusted details and fit Discord limits', async (t) => {
-  const f = fixture(t);
-  await enable(f);
-  f.discord.routes = () => [{ id: 'catch-all', name: '*'.repeat(200) }];
-  for (let i = 1; i <= 6; i++) f.edgeEvents.push({ ...f.alert(i, 'auth.recovery', 'warning'),
-    action: '*'.repeat(200), ruleUrl: 'https://evil.test/secret', securityAction: 'Blocked', securityEngine: 'WAF',
-    source: '<@123456789012345678>', securityReason: `${i} <@123456789012345678>\n${'*'.repeat(300)}` });
-  await f.discord.tick();
-  const payload = f.messages()[0];
-  assert(!JSON.stringify(payload).includes('evil.test'));
-  assert(payload.content.includes('\\*'));
-  assert(payload.content.includes('\\<@'));
-  assert(payload.content.length <= 2000);
-  assert.equal(payload.embeds, undefined);
-  assert.deepEqual(payload.allowed_mentions, { parse: [] });
-});
-
-test('settings save holds the delivery lock while querying the edge', async (t) => {
-  const f = fixture(t);
-  await enable(f);
-  let release;
-  f.discord.edge = () => new Promise((resolve) => { release = resolve; });
-  const saving = f.discord.save({ enabled: true, recipientId: '123456789012345678' });
-  await f.discord.tick();
-  assert.equal(f.calls.length, 0);
-  await assert.rejects(f.discord.test(), /already in progress/);
-  assert.throws(() => f.discord.remove(), /already in progress/);
-  release({ latest: 0 });
-  await saving;
-  assert.equal(f.discord.busy, false);
-});
-
 test('controller records sustained edge outages and recovery once, even with Discord disabled', async (t) => {
   const f = fixture(t);
   let available = false;
@@ -331,17 +195,15 @@ test('controller records sustained edge outages and recovery once, even with Dis
   await new DiscordAlerts(f.discord).checkEdge();
   assert.deepEqual(f.archive.alertsAfter(0).map((e) => e.event), ['Edge is unavailable']);
   assert.equal(f.messages().length, 0);
-  // Existing enabled delivery must work without the edge socket, including after restart.
+  // Delivery works without the edge socket, once the outage has lasted long enough.
   f.store.set('discord', { enabled: true, botToken, recipientId });
-  await f.discord.tick();
-  assert.match(f.messages()[0].content, /Edge is unavailable/);
+  await f.tick(6);
+  assert.match(f.messages()[0].content, /Edge is down/);
   available = true;
-  await f.discord.checkEdge();
-  await f.discord.checkEdge();
-  assert.deepEqual(f.archive.alertsAfter(0).map((e) => e.event), ['Edge is unavailable', 'Edge connection recovered']);
-  f.advance(300000);
-  await f.discord.tick();
-  assert.match(f.messages()[1].content, /Edge connection recovered/);
+  await f.tick(6);
+  assert.match(f.messages()[1].content, /Recovered: Edge is down/);
+  assert.deepEqual(f.archive.alertsAfter(0).map((e) => e.event),
+    ['Edge is unavailable', 'Edge connection recovered']);
 });
 
 test('short edge interruptions do not produce outage alerts', async (t) => {

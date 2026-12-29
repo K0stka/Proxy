@@ -1,10 +1,10 @@
 FROM node:26-alpine3.24
-ARG PROXY_SECURITY_REFRESH
-RUN apk upgrade --no-cache && apk add --no-cache docker-cli docker-cli-compose docker-cli-buildx git python3
-ENV DOCKER_BUILDKIT=1
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --ignore-scripts
+ARG PROXY_SECURITY_REFRESH
+RUN apk upgrade --no-cache && apk add --no-cache docker-cli docker-cli-compose docker-cli-buildx git python3
+ENV DOCKER_BUILDKIT=1
 COPY --chmod=u=rwX,go=rX . .
 RUN mkdir -p /app/dist /app/node_modules/.vite-temp \
     && chown node:node /app/dist /app/node_modules/.vite-temp

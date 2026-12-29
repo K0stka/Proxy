@@ -1,4 +1,5 @@
 """Private CrowdSec administration socket. No Docker socket or host filesystem access."""
+import hashlib
 import http.server
 import ipaddress
 import json
@@ -14,6 +15,7 @@ import socket
 
 os.umask(0o027)
 ROOT = Path('/etc/crowdsec')
+DATA = Path('/var/lib/crowdsec/data')
 IPC = Path('/security-ipc')
 IPC.mkdir(exist_ok=True)
 os.chown(IPC, 0, 10000)
@@ -101,19 +103,40 @@ def cli(*args):
         raise RuntimeError('CrowdSec command failed')
     return result.stdout
 
+def listening(port):
+    try:
+        with socket.create_connection(('127.0.0.1', port), timeout=0.2):
+            return True
+    except OSError:
+        return False
+
 def reload_engine():
     # docker_start.sh execs CrowdSec after initialization.
     child.send_signal(signal.SIGHUP)
-    time.sleep(0.2)
-    for _ in range(40):
+    # The old listeners stay open briefly after the signal. Wait for them to close
+    # before looking for the new ones, or the reload looks finished while it starts.
+    deadline = time.monotonic() + 15
+    while listening(7422) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
         if child.poll() is not None:
             raise RuntimeError('CrowdSec stopped while reloading')
-        try:
-            with socket.create_connection(('127.0.0.1', 7422), timeout=0.2):
-                return
-        except OSError:
-            time.sleep(0.2)
+        if listening(8088) and listening(7422):
+            return
+        time.sleep(0.2)
     raise RuntimeError('CrowdSec reload timed out')
+
+def rules_fingerprint():
+    # Everything a hub upgrade can change: installed items and their data files.
+    digest = hashlib.sha256()
+    for directory in (ROOT / 'hub', DATA):
+        for path in sorted(directory.rglob('*')):
+            # The index changes without installed rules changing; databases change constantly.
+            if path.is_file() and path.name != '.index.json' and '.db' not in path.name:
+                digest.update(str(path).encode() + b'\0')
+                digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.digest()
 
 def validate_engine():
     result = subprocess.run(['crowdsec', '-t', '-c', str(ROOT / 'config.yaml')], capture_output=True, timeout=180)
@@ -124,10 +147,14 @@ def update():
     if not lock.acquire(blocking=False):
         return
     try:
+        before = rules_fingerprint()
         cli('hub', 'update')
         cli('hub', 'upgrade')
-        validate_engine()
-        reload_engine()
+        # Reloading interrupts inspection, so do it only when something changed
+        # or an earlier update may have left new files unloaded.
+        if state.get('error') or rules_fingerprint() != before:
+            validate_engine()
+            reload_engine()
         state.update(updated=time.time(), error=None)
     except Exception:
         state['error'] = 'Rule update failed; existing rules retained'

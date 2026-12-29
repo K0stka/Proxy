@@ -53,6 +53,7 @@ export async function logView(archive, edge, params, filters) {
   for (const item of [...(traffic?.serviceBreakdown ?? []), ...(control.serviceBreakdown ?? [])]) {
     const total = services.get(item.service) ?? { service: item.service, success: 0, clientErrors: 0, serverErrors: 0 };
     for (const key of ['success', 'clientErrors', 'serverErrors']) total[key] += item[key] ?? 0;
+    if (item.series) total.series = item.series.map((point, i) => [point[0] + (total.series?.[i]?.[0] ?? 0), point[1] + (total.series?.[i]?.[1] ?? 0)]);
     services.set(item.service, total);
   }
   const options = Object.fromEntries(['event', 'suspicious', 'method', 'status', 'severity', 'role'].map((field) =>
