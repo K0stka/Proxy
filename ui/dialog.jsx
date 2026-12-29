@@ -26,7 +26,7 @@ export function ConfirmDialog({ title, subject, note, action = 'Delete', busy = 
       {note && <p>{note}</p>}
       <div className="dialog-actions">
         <Button className="secondary" disabled={busy} onClick={onCancel}>Cancel</Button>
-        <Button className="primary" loading={busy} onClick={onConfirm}>{action}</Button>
+        <Button className="primary" color="red.8" loading={busy} onClick={onConfirm}>{action}</Button>
       </div>
     </Modal>
   );

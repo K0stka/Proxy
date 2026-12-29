@@ -8,15 +8,26 @@ The main screen is a routing workspace: discovered services on one side, their p
 
 Navigation: **Routes · Services · Folders · Domains · Logs · Security · Settings**.
 
-- **Routes:** Type tabs with counts and an enabled total; destination, status, open, edit and disable actions.
+- **Routes:** The home screen. A summary says whether anything is wrong (unreachable backends, certificates, logging, CrowdSec) and lists each problem as a link; below it, search, type and Failing/Disabled filters, and one row per route with status, name and type, public address, destination, enable switch, open link and a menu for edit and delete.
 - **Logs:** Filter bar, summary figures and traffic chart, a per-service table, then requests.
 - **Security:** Protection status, blocked traffic over time, targeted services, sources that were stopped, alerts, policy, allowed addresses and audit logs.
-- **Services:** Rows grouped by host, with service names, Docker-style `host:internal (protocol)` port mappings and icon actions. Stale discovery and per-server failures remain visible; the update timestamp is omitted.
-- **Domains:** Individual Add/Edit flows, apex-only or apex-plus-wildcard coverage, expiry, renewal status, and last failure.
-- **Folders:** Folder paths and inclusion/exclusion rules.
-- **Settings:** One scrolling page with admin hostname, shared certificate preferences/email, and passkeys. Core connection is configured in environment; servers and published ports are discovered automatically.
+- **Services:** Rows grouped by host, with container state, service name, Docker-style `host:internal (protocol)` port mapping and the routes that publish it (or Create route). Search and a with/without route filter. Stale discovery and per-server failures remain visible; the update timestamp is omitted.
+- **Domains:** Certificate status, apex-only or apex-plus-wildcard coverage, expiry with days left, last check, the routes using the domain, and last failure.
+- **Folders:** Folder paths, inclusion/exclusion rules and the routes using each folder.
+- **Settings:** One scrolling page (title and explanation beside each card; Save is enabled once something changed) with admin hostname, shared certificate preferences/email, and passkeys. Core connection is configured in environment; servers and published ports are discovered automatically.
 
-Use Mantine components throughout, with warm neutral surfaces, a deep navy horizontal navigation bar on desktop, restrained teal accents, consistent form spacing and compact readable rows. On phones, use a compact header, a fixed five-item bottom navigation, touch-sized actions, stacked cards and single-column forms. Light and dark themes share the same layout. File patterns and network ranges use editable chips. Route creation uses a full-page step-by-step wizard with review before saving. Route editing shows all settings on one page; a leading switch in Routes enables or disables each route. Folder rules are edited in Folders. Desktop routes use a name column and one mapping column centered on aligned arrows, with filters next to the page title. Service destinations show the service and its host. Services and Domains use full-width rows; Services groups rows by host and shows ports as `host:internal (protocol)`. Routes, Services and Folders phone cards use one 2x2 unit with the icon centered in a left column that spans both rows, the identity top-right and the detail bottom-right on a single elided line, then a footer holding the state on the left and the inline icon actions on the right; Domains keep their two-line identity and fact grid with the same footer. Folders uses the same row design as Services, with names, left-aligned paths and icon actions. Route creation returns to Routes when saved or cancelled. Wizards show Cancel on the first step and Back on later steps. Domain subtitles show the apex name and optional wildcard coverage, without a redundant Ready label. Settings shows all sections in one scrolling column with subtitles. Main navigation and wizard progress stay fixed while long content scrolls. Status always has a text label. Advanced options stay collapsed. Live edits use the same validated activation and rollback as publishing. Runtime theme styles use a fresh CSP nonce per HTML response; inline scripts remain blocked.
+Use Mantine components throughout, with warm neutral surfaces, a deep navy horizontal navigation bar on desktop, restrained teal accents, consistent form spacing and compact readable rows. On phones, use a compact header, a fixed bottom navigation, touch-sized actions and single-column forms. Light and dark themes share the same layout. Main navigation and wizard progress stay fixed while long content scrolls. Runtime theme styles use a fresh CSP nonce per HTML response; inline scripts remain blocked.
+
+### Shared page system
+
+- **Header:** title, a quiet count, and the page's actions on the right; one primary action per page.
+- **Toolbar:** search, a segmented choice with counts (a select on phones) and one-tap quick filters. Short lists (Folders, Domains) have none.
+- **Lists:** one card with a column header and fixed column tracks, so nothing scrolls sideways; text wraps. Phones drop the header and stack each row: identity and status, facts, then controls.
+- **Status:** a dot and a word, never color alone. A backend is only called Online when the edge probed it; otherwise a published route is Enabled.
+- **Row actions:** the name opens the record; frequent actions (switch, open, check, git pull) stay visible; edit and delete sit in a ⋯ menu. Destructive actions are confirmed with a red button.
+- **Empty states:** an icon, what is missing, one sentence and the action that fixes it; filtered-out lists offer Clear filters.
+
+Route creation uses a full-page four-step wizard with review before saving; new routes are saved disabled. Editing shows one page of titled cards (General, Destination, Public address). Wizards show Cancel on the first step and Back on later steps, and return to the page they came from. File patterns and network ranges use editable chips. Folder rules are edited in Folders. Advanced options stay collapsed. Live edits use the same validated activation and rollback as publishing.
 
 ### Logs, security and data tables
 

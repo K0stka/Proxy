@@ -407,7 +407,8 @@ const certTimer = setInterval(
       failed = 'Certificate reload failed; current workers retained';
       traffic.monitor.add({ type: 'operation', service: 'management', severity: 'warning', event: failed });
     }),
-  30000,
+  // Shortened by the container tests, which wait for a reload.
+  Number(process.env.PROXY_CERT_CHECK_MS) || 30000,
 );
 certTimer.unref();
 const securityTimer = security.enabled ? setInterval(() => security.status().catch(() => {}), 15000) : null;

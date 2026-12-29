@@ -146,7 +146,8 @@ export function createApp({
       try { value = await edge('/status', { timeout: 1500 }); }
       catch { value = { available: false }; }
       if (generation === statusGeneration) {
-        const summary = (status) => JSON.stringify([status.available, status.hash, status.policyHash, status.error, status.readyDomains]);
+        const summary = (status) => JSON.stringify([status.available, status.hash, status.policyHash, status.error, status.readyDomains,
+          status.health?.backends, status.health?.logError, status.health?.crowdsec?.available]);
         const changed = statusCache && summary(statusCache.value) !== summary(value);
         statusCache = { value, time: Date.now() };
         if (changed) publishUpdate('state');

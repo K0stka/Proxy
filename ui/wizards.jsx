@@ -33,6 +33,7 @@ import {
 } from './routes.js';
 export function Wizard({
   title,
+  heading: name,
   steps,
   step,
   onStep,
@@ -44,6 +45,7 @@ export function Wizard({
   error,
   canContinue = true,
   onValidate,
+  sectioned = false,
 }) {
   const heading = useRef(null);
   const mobile = useMediaQuery('(max-width: 760px)', undefined, { getInitialValueInEffect: false });
@@ -56,7 +58,7 @@ export function Wizard({
   }, [step]);
   return (
     <main className="wizard-shell">
-      <div className={`wizard-body${steps.length === 1 ? ' single-page' : ''}`}>
+      <div className={`wizard-body${steps.length === 1 ? ' single-page' : ''}${sectioned ? ' sectioned' : ''}`}>
         {steps.length > 1 && (
           <nav className="wizard-steps" aria-label="Progress">
             <Stepper
@@ -76,7 +78,7 @@ export function Wizard({
           <div className="wizard-heading">
             <span className="hint">{title}</span>
             <h1 ref={heading} tabIndex={-1}>
-              {steps[step]}
+              {name ?? steps[step]}
             </h1>
           </div>
           <form
@@ -292,9 +294,17 @@ const loadSites = async (signal) => {
   const next = await api('/sites', { signal });
   return { ...next, folders: next.folders.toSorted(byName) };
 };
+/** A titled card on the single-page editor; the create steps already have their own heading. */
+function Section({ title, titled, children }) {
+  return titled ? <section className="form-section"><h2>{title}</h2>{children}</section> : children;
+}
 function Summary({ route }) {
   return (
     <dl className="review-list">
+      <div>
+        <dt>Name</dt>
+        <dd>{route.name}</dd>
+      </div>
       <div>
         <dt>Type</dt>
         <dd>{kindName[route.kind]}</dd>
@@ -432,6 +442,8 @@ export default function RouteWizard({ initial, state, onClose, onSaved, publishO
   return (
     <Wizard
       title={publishOnly ? 'Enable route' : initial.id ? 'Edit route' : 'Create route'}
+      heading={editing ? initial.name : undefined}
+      sectioned={editing}
       steps={steps}
       step={editing ? 0 : step}
       onStep={(s) => {
@@ -466,7 +478,7 @@ export default function RouteWizard({ initial, state, onClose, onSaved, publishO
       }
     >
       {!publishOnly && (editing || step === 0) && (
-        <>
+        <Section title="General" titled={editing}>
           <TextInput
             required
             maxLength={80}
@@ -476,8 +488,7 @@ export default function RouteWizard({ initial, state, onClose, onSaved, publishO
             placeholder="Portfolio"
             label="Name"
           />
-          <h2>Type</h2>
-          <div className="type-grid">
+          <div className="type-grid" role="group" aria-label="Type">
             {[
               ['http', 'Service', Globe, 'Proxy a web service'],
               ['static', 'Static site', FolderOpen, 'Serve a folder'],
@@ -510,18 +521,19 @@ export default function RouteWizard({ initial, state, onClose, onSaved, publishO
                   )
                 }
               >
-                <Icon size={22} />
+                <Icon size={18} />
                 <strong>{label}</strong>
                 <span>{hint}</span>
                 {route.kind === kind && <Check size={15} />}
               </Button>
             ))}
           </div>
-        </>
+        </Section>
       )}
       {!publishOnly &&
-        (editing || step === 1) &&
-        (route.kind === 'redirect' ? (
+        (editing || step === 1) && (
+        <Section title="Destination" titled={editing}>
+        {route.kind === 'redirect' ? (
           <>
             <TextInput
               required type="url" label="Destination URL"
@@ -640,9 +652,11 @@ export default function RouteWizard({ initial, state, onClose, onSaved, publishO
               </>
             )}
           </>
-        ))}
+        )}
+        </Section>
+      )}
       {!publishOnly && (editing || step === 2) && (
-        <>
+        <Section title="Public address" titled={editing}>
           {isWebsite(route) ? (
             <div className="field-pair">
               {state.domains.find((d) => d.name === domain)?.subdomains && (
@@ -765,7 +779,7 @@ export default function RouteWizard({ initial, state, onClose, onSaved, publishO
               </section>
             )}
           </Disclosure>
-        </>
+        </Section>
       )}
       {(publishOnly || (!editing && step === 3)) && (
         <>

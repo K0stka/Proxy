@@ -17,7 +17,7 @@ export function Button({ className = '', type = 'button', children, ...props }) 
         {children}
       </ActionIcon>
     );
-  if (className.includes('route-info') || className.includes('type-choice'))
+  if (className.includes('type-choice'))
     return (
       <UnstyledButton className={className} type={type} {...props}>
         {children}

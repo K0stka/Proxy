@@ -143,3 +143,75 @@ export function freshRoute(state) {
     source: null,
   };
 }
+
+const DAY = 86400000;
+/** The configured domain that serves this hostname: the longest match wins. */
+export const domainFor = (hostname, domains) => domains
+  .filter((d) => hostname === d.name || hostname.endsWith(`.${d.name}`))
+  .sort((a, b) => b.name.length - a.name.length)[0];
+export const routesOnDomain = (routes, domain, domains) => routes.filter((route) =>
+  isWebsite(route) ? domainFor(route.hostname, domains)?.name === domain.name
+    : route.streamTLS && route.tlsDomain === domain.name);
+
+export const daysLeft = (expires, now = Date.now()) => {
+  const time = Date.parse(expires);
+  return Number.isFinite(time) ? Math.floor((time - now) / DAY) : null;
+};
+/** Certificate state of one domain, worst first. Tones: bad, warn, ok. */
+export function domainStatus(domain, now = Date.now()) {
+  const days = daysLeft(domain.expires, now);
+  if (days !== null && days < 0) return { tone: 'bad', label: 'Expired' };
+  if (domain.error)
+    return domain.ready ? { tone: 'warn', label: 'Renewal failing' } : { tone: 'bad', label: 'Failed' };
+  if (domain.staging) return { tone: 'warn', label: 'Staging' };
+  if (!domain.ready) return { tone: 'warn', label: 'Pending' };
+  // Certificates renew with about a month to spare, so three weeks left means renewal is not happening.
+  if (days !== null && days < 21) return { tone: 'warn', label: 'Expiring' };
+  return { tone: 'ok', label: 'Valid' };
+}
+
+/**
+ * What the owner needs to know about one route. `problem` marks the states that need attention;
+ * a backend is only called online when the edge actually probed it.
+ */
+export function routeStatus(route, { edge, domains }, now = Date.now()) {
+  if (!route.published) return { tone: 'off', label: 'Disabled' };
+  if (edge.available !== true) return { tone: 'warn', label: 'Unknown' };
+  if (edge.health?.backends?.[route.id] === false)
+    return { tone: 'bad', label: 'Unreachable', problem: `${destination(route)} is not accepting connections` };
+  const name = isWebsite(route) ? domainFor(route.hostname, domains)?.name : route.streamTLS ? route.tlsDomain : null;
+  const domain = name && domains.find((d) => d.name === name);
+  if (domain) {
+    const certificate = domainStatus(domain, now);
+    // A valid certificate can still be serving traffic while its domain has something to report.
+    if (certificate.tone === 'bad' || !domain.ready) return { tone: 'bad', label: 'No certificate' };
+  }
+  return edge.health?.backends?.[route.id] ? { tone: 'ok', label: 'Online' } : { tone: 'ok', label: 'Enabled' };
+}
+
+/** Everything that is currently wrong, for the Routes summary. */
+export function attention(routes, { edge, domains }, now = Date.now()) {
+  const items = [];
+  for (const route of routes) {
+    const status = routeStatus(route, { edge, domains }, now);
+    if (status.problem) items.push({ key: route.id, tone: status.tone, title: route.name, detail: status.problem, route });
+  }
+  for (const domain of domains) {
+    const status = domainStatus(domain, now);
+    if (status.tone === 'ok') continue;
+    const days = daysLeft(domain.expires, now);
+    items.push({
+      key: `domain:${domain.name}`, tone: status.tone, title: domain.name, page: 'Domains',
+      detail: status.label === 'Expiring' ? `Certificate expires in ${days} days`
+        : status.label === 'Pending' ? 'No certificate yet'
+          : status.label === 'Staging' ? 'Using a test certificate'
+            : status.label === 'Expired' ? 'Certificate has expired'
+              : status.label === 'Failed' ? 'Certificate could not be issued'
+                : 'Certificate renewal is failing',
+    });
+  }
+  if (edge.health?.logError) items.push({ key: 'logs', tone: 'bad', title: 'Logs', detail: 'Requests are not being saved', page: 'Logs' });
+  if (edge.health?.crowdsec?.enabled !== false && edge.health?.crowdsec?.available === false)
+    items.push({ key: 'crowdsec', tone: 'bad', title: 'CrowdSec', detail: 'Protection service is unavailable', page: 'Security' });
+  return items.sort((a, b) => Number(b.tone === 'bad') - Number(a.tone === 'bad'));
+}

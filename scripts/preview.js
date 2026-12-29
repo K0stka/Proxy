@@ -67,7 +67,10 @@ if (!archive.securitySummary({}).decisions.length) [
 archive.flush();
 const released = new Set(), bannedSources = ['198.51.100.41'];
 const applied = () => ({ available: true, hash: snapshotHash(store.snapshot()), policyHash: policyHash(policy),
-  readyDomains: ['example.net'], wildcardDomains: ['example.net'], routes: store.snapshot().routes.filter((r) => r.published).map((r) => r.id) });
+  readyDomains: ['example.net'], wildcardDomains: ['example.net'], routes: store.snapshot().routes.filter((r) => r.published).map((r) => r.id),
+  // One backend is down so the Routes summary has something to show.
+  health: { logError: null, backends: Object.fromEntries(store.snapshot().routes.filter((r) => r.published && ['http', 'tcp'].includes(r.kind))
+    .map((r) => [r.id, r.name !== 'Media server'])) } });
 await writeFile(join(directory, 'example.net.json'), JSON.stringify({ ready: true, staging: false, subdomains: true,
   expires: new Date(Date.now() + 70 * 86400000).toISOString(), lastCheck: new Date().toISOString() }));
 const app = createApp({ policy, store, stateDir: directory, distDir: dist, development: true,

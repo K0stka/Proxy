@@ -1,11 +1,12 @@
 import React, { useState } from 'react';
-import { Alert, Group, Stack, PasswordInput, Switch, TextInput } from '@mantine/core';
+import { Alert, PasswordInput, Switch, TextInput } from '@mantine/core';
 import { Button } from './controls.jsx';
 import { api } from './api.js';
 import Help from './help.jsx';
 import { useToast } from './toasts.jsx';
 import { mutate, useRemembered, useResource } from './resource.js';
 import { LoadError } from './status.jsx';
+import SettingsSection from './settings-section.jsx';
 import { formatDateTime } from './date-time.js';
 
 export default function DiscordAlerts() {
@@ -29,9 +30,13 @@ export default function DiscordAlerts() {
       report(next.message ?? 'Discord alert settings saved.');
     } catch (e) { report(e.message, true); } finally { setBusy(null); }
   }
-  return <form onSubmit={(e) => { e.preventDefault(); action('save'); }}>
-    <Stack gap="lg">
-      <Group justify="space-between"><h2>Discord DMs</h2><Help label="About Discord notifications">You are messaged only when something needs you: the edge or CrowdSec down, a service unreachable, a certificate not renewing, a nearly full disk, logs not saving, a failed update or rollback, and passkey or recovery code changes. Outages must last a few minutes first, and you are told when they recover. Scanners and bans stay in Logs.</Help></Group>
+  return <SettingsSection id="notifications" title="Discord DMs" description="A direct message when something needs you."
+    onSubmit={(e) => { e.preventDefault(); action('save'); }}
+    aside={<Help label="About Discord notifications">You are messaged only when something needs you: the edge or CrowdSec down, a service unreachable, a certificate not renewing, a nearly full disk, logs not saving, a failed update or rollback, and passkey or recovery code changes. Outages must last a few minutes first, and you are told when they recover. Scanners and bans stay in Logs.</Help>}
+    footer={<>
+      <Button className="secondary" loading={busy === 'test'} disabled={Boolean(busy) || !status?.configured} onClick={() => action('test')}>Send test DM</Button>
+      <Button className="primary" type="submit" loading={busy === 'save'} disabled={Boolean(busy) || !status || !draft}>Save changes</Button>
+    </>}>
       <LoadError error={resource.error} onRetry={resource.reload} busy={resource.fetching} />
       {status?.error && <Alert color="yellow">{status.error}</Alert>}
       {status?.active?.length > 0 && <Alert color="yellow" title="Ongoing problems">
@@ -45,10 +50,5 @@ export default function DiscordAlerts() {
         onChange={(e) => edit('token', e.currentTarget.value)} />
       <TextInput label="Recipient user ID" description="Discord → Settings → Advanced → Developer Mode, then right-click your profile → Copy User ID. Share a server with the bot and allow direct messages."
         value={recipientId} maxLength={20} disabled={!status || Boolean(busy)} onChange={(e) => edit('recipientId', e.currentTarget.value)} />
-      <Group justify="flex-end">
-        <Button className="secondary" loading={busy === 'test'} disabled={Boolean(busy) || !status?.configured} onClick={() => action('test')}>Send test DM</Button>
-        <Button className="primary" type="submit" loading={busy === 'save'} disabled={Boolean(busy) || !status}>Save changes</Button>
-      </Group>
-    </Stack>
-  </form>;
+  </SettingsSection>;
 }

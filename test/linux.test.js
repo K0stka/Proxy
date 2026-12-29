@@ -132,7 +132,7 @@ test(
     const start = () => {
       const child = spawn(process.execPath, ['edge/main.js'], {
         cwd: '/app',
-        env: { ...process.env, ...policyEnv(policy), PROXY_EDGE_SOCKET: socket },
+        env: { ...process.env, ...policyEnv(policy), PROXY_EDGE_SOCKET: socket, PROXY_CERT_CHECK_MS: '2000' },
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       child.stdout.on('data', (b) => (logs += b));
