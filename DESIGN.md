@@ -111,7 +111,9 @@ For each certificate-covered domain, unmatched HTTP hostnames return the embedde
 
 For unrelated or certificate-uncovered TLS names, reject the TLS handshake: an HTTP 404 cannot be shown before TLS succeeds. Use a global HTTP default server returning 404 and a rejecting TLS default server. Validate Host/SNI consistency to prevent cross-host routing.
 
-On website routes, NGINX-generated upstream connection failures display the embedded **502** page while preserving status 502. Upstream timeouts remain HTTP 504 and display the embedded **504** page. Backend 500 responses use the embedded 500 page. Other application responses retain their bodies. Never show host addresses, internal names, stack traces, or reflected unescaped request values. The error pages work when the home server and controller are offline. TCP/UDP cannot display HTML errors.
+On website routes, the embedded page replaces errors NGINX generates itself: **502** when the backend cannot be reached and **504** on an upstream timeout (status preserved), plus its own 404 and 500 responses. A backend that does answer keeps its response. The exceptions, for statuses 404, 500, 502 and 504 only, are a default error page from nginx, openresty or Apache, and an empty body; those are replaced with the embedded page under the original status. Everything else, including JSON, custom pages and compressed bodies, passes through unchanged.
+
+`edge/error-pages.lua` does this in the header and body filters. It only holds back an uncompressed response of at most 4 KiB that is `text/html` (or has no type) and begins like a default page; streams, large and non-error responses are not buffered. A small held page that turns out to be custom is sent with its bytes intact but chunked, without `Content-Length`. HEAD requests are changed only for a declared `Content-Length: 0`, and an empty chunked body with a non-HTML type is left as sent. Never show host addresses, internal names, stack traces, or reflected unescaped request values. The error pages work when the home server and controller are offline. TCP/UDP cannot display HTML errors.
 
 ## Security and safe changes
 

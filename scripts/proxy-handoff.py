@@ -6,7 +6,7 @@ Only a root Unix peer may request a version deployment. No TCP control listener.
 """
 import argparse
 import copy
-from contextlib import closing
+from contextlib import closing, contextmanager
 import datetime
 import http.client
 import http.server
@@ -34,12 +34,88 @@ AUDIT = Path('/var/log/proxy-deployments.jsonl')
 NETWORK = ipaddress.ip_network('10.254.240.0/24')
 MAX_GENERATIONS = 16
 DRAIN_SECONDS = 3600
+MAX_FORWARD_BYTES = 8_000_000  # The controller's own limit for edge responses.
+MAX_STREAMS = 32
+# Forwards that change nothing. They never wait for the deployment lock.
+READ_EXACT = ('/status', '/network')
+READ_QUERY = ('/logs', '/log-summary', '/monitoring', '/alerts', '/security')
+GENERIC_FAILURE = 'Handoff failed; previous deployment retained. Check deployment audit.'
 
 
 class ControlError(RuntimeError):
     def __init__(self, status):
         super().__init__('Control operation failed: HTTP ' + str(status))
         self.status = status
+
+
+class HandoffError(RuntimeError):
+    """A failure whose message is written here and is safe to show to the application."""
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
+def public_message(value):
+    # Edge messages are written for the UI; still refuse anything that names a filesystem path.
+    if not isinstance(value, str):
+        return 'Edge operation failed'
+    message = ''.join(c for c in value.split('\n')[0] if c.isprintable())[:300].strip()
+    if not message or re.search(r'(?<![\w.:/-])/(?:app|audit|etc|handoff|home|ipc|logs|proc|root|run|runtime|'
+                                r'security-ipc|sites|tls|tmp|usr|var)(?![\w-])', message):
+        return 'Edge operation failed'
+    return message
+
+
+def failure_reason(logs, snapshot):
+    """Map a failed candidate's output to fixed text; log content is never echoed."""
+    match = re.search(r'Certificate for ([a-z0-9.-]{1,253}) is not ready', logs)
+    if match:
+        known = {d.get('name') for d in snapshot.get('settings', {}).get('domains', [])}
+        known.update(route.get('tlsDomain') for route in snapshot.get('routes', []))
+        name = match[1] if match[1] in known else 'a published domain'
+        return 'the certificate for ' + name + ' is not ready; issue it before publishing'
+    for marker, reason in [
+        ('NGINX rejected the candidate configuration', 'NGINX rejected the new configuration'),
+        ('Switch ACME staging off', 'switch ACME staging off and issue production certificates first'),
+        ('Folder is missing, unreadable, or a symlink', 'a static site folder is missing, unreadable or a symlink'),
+        ('Folder is too large', 'a static site folder is too large'),
+        ('Too many exposed files across sites', 'the static sites expose too many files'),
+        ('Edge activation failed', 'NGINX could not start; check that no published port is already in use'),
+    ]:
+        if marker in logs:
+            return reason
+    return None
+
+
+def container_logs(container):
+    try:
+        with UnixHTTP('/var/run/docker.sock', timeout=3) as connection:
+            connection.request('GET', '/v1.52/containers/' + container + '/logs?stdout=1&stderr=1&tail=200')
+            response = connection.getresponse()
+            return response.read(262_144).decode(errors='replace') if response.status == 200 else ''
+    except (OSError, http.client.HTTPException):
+        return ''
+
+
+def forward(path, method, url, body=None):
+    """Relay one application request to an edge, keeping its status and error message."""
+    try:
+        with UnixHTTP(path) as connection:
+            connection.request(method, url, None if body is None else json.dumps(body),
+                               {'Content-Type': 'application/json'})
+            response = connection.getresponse()
+            raw = response.read(MAX_FORWARD_BYTES + 1)
+    except (OSError, http.client.HTTPException):
+        raise HandoffError(503, 'Edge did not respond. Check the edge service before retrying.') from None
+    if len(raw) > MAX_FORWARD_BYTES:
+        raise HandoffError(502, 'Edge response is too large; narrow the request')
+    if response.status < 400:
+        return 200, raw
+    try:
+        message = json.loads(raw)['error']
+    except (ValueError, TypeError, KeyError):
+        message = None
+    return min(response.status, 599), json.dumps({'error': public_message(message)}).encode()
 
 
 def run(args, **kwargs):
@@ -188,8 +264,85 @@ def generation_count(entry):
     return count
 
 
-class Broker:
+class EventStream:
+    def __init__(self, generation):
+        self.generation, self.sock, self.closed = generation, None, False
+
+    def close(self):
+        self.closed = True
+        if self.sock:
+            try:
+                self.sock.shutdown(socket.SHUT_RDWR)  # Wakes the thread relaying this stream.
+            except OSError:
+                pass
+
+
+class Published:
+    """The committed generations, readable without the deployment lock.
+
+    Broker.state changes during a switch and may still be rolled back; readers only
+    see what publish() recorded. Reads hold a short lease so a generation is not
+    removed under them. Event streams never block removal: they are disconnected.
+    """
     def __init__(self):
+        self.changed = threading.Condition()
+        self.target = None
+        self.leases = {}
+        self.streams = set()
+
+    def publish(self, state):
+        with self.changed:
+            self.target = {'id': state['edge']['id'], 'socket': state['edge'].get('socket'),
+                           'control': state['control'].get('ip')}
+            # Subscribers reconnect and then follow the new generation.
+            for stream in self.streams:
+                if stream.generation != self.target['id']:
+                    stream.close()
+
+    @contextmanager
+    def lease(self):
+        with self.changed:
+            target = self.target
+            self.leases[target['id']] = self.leases.get(target['id'], 0) + 1
+        try:
+            yield target
+        finally:
+            with self.changed:
+                self.leases[target['id']] -= 1
+                if not self.leases[target['id']]:
+                    del self.leases[target['id']]
+                self.changed.notify_all()
+
+    @contextmanager
+    def stream(self):
+        with self.changed:
+            target = self.target
+            stream = EventStream(target['id'])
+            self.streams.add(stream)
+        try:
+            yield target, stream
+        finally:
+            with self.changed:
+                self.streams.discard(stream)
+
+    def attach(self, stream, sock):
+        with self.changed:
+            stream.sock = sock
+            return not stream.closed
+
+    def quiesce(self, generation, timeout=40):
+        with self.changed:
+            for stream in self.streams:
+                if stream.generation == generation:
+                    stream.close()
+            self.changed.wait_for(lambda: generation not in self.leases, timeout)
+
+
+class Broker:
+    published = Published()  # Replaced per instance; the default serves partial test doubles.
+
+    def __init__(self):
+        self.published = Published()
         self.lock = threading.RLock()
         self.config = json.loads((STATE / 'templates.json').read_text())
         self.state = json.loads((STATE / 'state.json').read_text())
@@ -197,6 +350,7 @@ class Broker:
         self.vip = self.config['vip']
         if ipaddress.ip_address(self.vip).version != 4:
             raise RuntimeError('This deployment requires one IPv4 ingress address')
+        self.published.publish(self.state)
 
     def persist(self):
         atomic(STATE / 'state.json', self.state)
@@ -304,9 +458,9 @@ class Broker:
             self.config = json.loads((STATE / 'templates.json').read_text())
         memory = dict(line.split(':', 1) for line in Path('/proc/meminfo').read_text().splitlines())
         if int(memory['MemAvailable'].split()[0]) < 512 * 1024:
-            raise RuntimeError('Insufficient free memory for a safe overlapping deployment')
+            raise HandoffError(503, 'Handoff failed; previous deployment retained: not enough free memory.')
         if shutil.disk_usage(STATE).free < 2 * 1024 ** 3:
-            raise RuntimeError('Insufficient free disk space for a safe overlapping deployment')
+            raise HandoffError(503, 'Handoff failed; previous deployment retained: not enough free disk space.')
         used = {entry['ip'] for entry in [self.state['edge'], self.state['control'], *self.state['draining']]}
         used.update(entry['ip'] for entry in self.state.get('pending', []))
         # A removed IPVS destination can still have kernel flow records. Never
@@ -319,7 +473,8 @@ class Broker:
         used.update(reserved)
         ip = next((f'10.254.240.{i}' for i in range(2, 251) if f'10.254.240.{i}' not in used), None)
         if not ip or len(self.state['draining']) + len(self.state.get('pending', [])) >= MAX_GENERATIONS:
-            raise RuntimeError('Drain capacity reached; retry after old sessions retire')
+            raise HandoffError(503, 'Handoff failed; previous deployment retained: '
+                                    'too many generations are draining; retry after old sessions retire.')
         identifier = uuid.uuid4().hex
         entry = {'id': identifier, 'ip': ip, 'role': role, 'image': image, 'created': time.time()}
         entry['name'] = self.generation_name(role, image)
@@ -379,6 +534,8 @@ class Broker:
             docker('POST', '/containers/' + entry['container'] + '/start')
             audit('spawned', role=role, generation=identifier, name=entry['name'])
             deadline = time.monotonic() + 20
+            next_inspection = time.monotonic() + 1
+            reason = None
             while time.monotonic() < deadline:
                 try:
                     if role == 'edge':
@@ -398,7 +555,18 @@ class Broker:
                                 raise RuntimeError('Candidate management is unavailable')
                     return entry
                 except (OSError, RuntimeError, ValueError, http.client.HTTPException):
+                    if role == 'edge' and time.monotonic() >= next_inspection:
+                        next_inspection = time.monotonic() + 1
+                        # A crashed candidate with a known cause will not recover.
+                        if inspect(entry['container'])['State']['Status'] in ['exited', 'restarting', 'dead']:
+                            reason = failure_reason(container_logs(entry['container']), snapshot)
+                            if reason:
+                                break
                     time.sleep(.1)
+            if role == 'edge':
+                reason = reason or failure_reason(container_logs(entry['container']), snapshot)
+            if reason:
+                raise HandoffError(502, 'Publishing failed: ' + reason + '. Previous deployment retained.')
             raise RuntimeError('Candidate failed readiness verification')
         except BaseException:
             audit('candidate_failed', role=role, generation=identifier)
@@ -408,6 +576,7 @@ class Broker:
             raise
 
     def remove(self, entry):
+        self.published.quiesce(entry['id'])
         if getattr(self, 'config', {}).get('logVolume') and entry.get('container'):
             from proxy_log_storage import sync
             # Flush a retiring legacy writer before its private directory is removed.
@@ -478,6 +647,7 @@ class Broker:
             self.persist()
             audit('rollback', generation=edge['id'])
             raise
+        self.published.publish(self.state)
         audit('switched', generation=edge['id'], reason=reason,
               drainSeconds=DRAIN_SECONDS, retiring=[e['id'] for e in retiring],
               retirementDeadline=datetime.datetime.fromtimestamp(
@@ -656,7 +826,11 @@ class Broker:
         status = request(self.state['edge']['socket'], 'GET', '/status')
         if not self.state['edge'].get('legacy') and (
                 body.get('expectedHash') != status['hash'] or body.get('expectedPolicyHash') != status['policyHash']):
-            raise RuntimeError('Configuration changed concurrently; refresh before retrying')
+            raise HandoffError(409, 'Configuration changed concurrently; refresh before retrying')
+        try:
+            ports(body, self.vip)
+        except ValueError as error:  # Fixed messages from ports() itself or integer parsing.
+            raise HandoffError(400, 'Publishing failed: ' + public_message(str(error))) from None
         candidate = self.new('edge', self.state['edge']['image'], body)
         snapshot = {key: value for key, value in body.items()
                     if key not in ['expectedHash', 'expectedPolicyHash']}
@@ -684,6 +858,16 @@ class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
     request_queue_size = 16
     permits = threading.BoundedSemaphore(8)
+    stream_permits = threading.BoundedSemaphore(MAX_STREAMS)
+    streaming = set()
+
+    def promote(self, request):
+        """Move a long-lived event stream out of the short-request budget."""
+        if not self.stream_permits.acquire(blocking=False):
+            return False
+        self.streaming.add(request)
+        self.permits.release()
+        return True
 
     def process_request(self, request, address):
         if not self.permits.acquire(blocking=False):
@@ -695,10 +879,16 @@ class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         try:
             super().process_request_thread(request, address)
         finally:
-            self.permits.release()
+            if request in self.streaming:
+                self.streaming.discard(request)
+                self.stream_permits.release()
+            else:
+                self.permits.release()
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
+    timeout = 40  # Also bounds reading the request line and headers.
+
     def log_message(self, *_):
         pass
 
@@ -708,10 +898,63 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         self.handle_request()
 
+    def peer_uid(self):
+        return struct.unpack('3i', self.connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
+
+    def reply(self, status, raw):
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def stream_events(self):
+        unavailable = json.dumps({'error': 'Event stream is unavailable'}).encode()
+        if not self.server.promote(self.request):
+            return self.reply(503, unavailable)
+        published = self.server.broker.published
+        started = False
+        try:
+            with published.stream() as (target, stream):
+                # The edge sends a heartbeat every 20 seconds.
+                with UnixHTTP(target['socket'], timeout=60) as upstream:
+                    upstream.connect()
+                    if published.attach(stream, upstream.sock):
+                        upstream.request('GET', '/events')
+                        response = upstream.getresponse()
+                        if response.status == 200 and response.headers.get_content_type() == 'text/event-stream':
+                            self.connection.settimeout(10)  # A stalled reader is dropped.
+                            started = True
+                            self.send_response(200)
+                            self.send_header('Content-Type', 'text/event-stream')
+                            self.send_header('Cache-Control', 'no-cache, no-transform')
+                            self.send_header('Connection', 'close')
+                            self.end_headers()
+                            while chunk := response.read1(4096):
+                                self.wfile.write(chunk)
+        except (OSError, http.client.HTTPException):
+            pass  # Either side closed; EventSource reconnects.
+        if not started:
+            self.reply(503, unavailable)
+
+    def read_forward(self):
+        broker = self.server.broker
+        with broker.published.lease() as target:
+            status, raw = forward(target['socket'], 'GET', self.path)
+            if self.path == '/status' and status == 200:
+                value = json.loads(raw)
+                if not value.get('available') or value.get('error'):
+                    raise RuntimeError('Active edge is unavailable')
+                with closing(http.client.HTTPConnection(target['control'], 3001, timeout=2)) as connection:
+                    connection.request('GET', '/healthz')
+                    if connection.getresponse().status != 200:
+                        raise RuntimeError('Active controller is unavailable')
+        return status, raw
+
     def handle_request(self):
         self.connection.settimeout(40)
-        uid = struct.unpack('3i', self.connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
-        status, result = 200, None
+        uid = self.peer_uid()
+        status, raw = 200, None
         try:
             if uid not in [0, 10001, 10002] or (uid == 10002 and (self.command, self.path) != ('GET', '/status')):
                 raise PermissionError('Unauthorized control peer')
@@ -720,46 +963,45 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise ValueError('Invalid control body length')
             body = json.loads(self.rfile.read(size)) if size else None
             broker = self.server.broker
-            with broker.lock:
-                if self.path == '/deploy' and self.command == 'POST' and uid == 0:
-                    result = broker.deploy(body)
-                elif self.path == '/retire-draining' and self.command == 'POST' and uid == 0:
-                    result = broker.force_retire()
-                elif self.path == '/inventory' and self.command == 'POST' and uid == 0:
-                    broker.persist()
-                    result = {'services': [entry.get('name', entry['id']) for entry in
-                              [broker.state['edge'], broker.state['control'], *broker.state['draining']]]}
-                elif self.path == '/apply' and self.command == 'POST' and uid in [0, 10001]:
-                    result = broker.apply(body)
-                elif (self.command, self.path) in [('GET', '/status'), ('GET', '/network'),
-                       ('POST', '/probe'), ('POST', '/sites/inspect')] or (
-                       self.command == 'GET' and self.path.partition('?')[0] in
-                       ['/logs', '/log-summary', '/monitoring', '/alerts', '/security']) or (
-                       self.command == 'POST' and self.path in
-                       ['/security/configure', '/security/release', '/security/update']):
-                    result = request(broker.state['edge']['socket'], self.command, self.path, body)
-                    if self.path == '/status':
-                        if not result.get('available') or result.get('error'):
-                            raise RuntimeError('Active edge is unavailable')
-                        with closing(http.client.HTTPConnection(broker.state['control']['ip'], 3001, timeout=2)) as connection:
-                            connection.request('GET', '/healthz')
-                            if connection.getresponse().status != 200:
-                                raise RuntimeError('Active controller is unavailable')
-                else:
-                    raise PermissionError('Unsupported control operation')
+            path = self.path.partition('?')[0]
+            if (self.command, self.path) == ('GET', '/events'):
+                return self.stream_events()
+            if self.command == 'GET' and (self.path in READ_EXACT or path in READ_QUERY):
+                status, raw = self.read_forward()
+            else:
+                with broker.lock:
+                    if self.path == '/deploy' and self.command == 'POST' and uid == 0:
+                        result = broker.deploy(body)
+                    elif self.path == '/retire-draining' and self.command == 'POST' and uid == 0:
+                        result = broker.force_retire()
+                    elif self.path == '/inventory' and self.command == 'POST' and uid == 0:
+                        broker.persist()
+                        result = {'services': [entry.get('name', entry['id']) for entry in
+                                  [broker.state['edge'], broker.state['control'], *broker.state['draining']]]}
+                    elif self.path == '/apply' and self.command == 'POST' and uid in [0, 10001]:
+                        result = broker.apply(body)
+                    elif self.command == 'POST' and self.path in ['/probe', '/sites/inspect',
+                            '/security/configure', '/security/release', '/security/update']:
+                        status, raw = forward(broker.state['edge']['socket'], self.command, self.path, body)
+                    else:
+                        raise PermissionError('Unsupported control operation')
+                if raw is None:
+                    raw = json.dumps(result).encode()
         except PermissionError:
             status, result = 403, {'error': 'Unsupported control operation'}
+            raw = None
+        except HandoffError as error:
+            status, result = error.status, {'error': str(error)}
+            raw = None
+            audit('failed', operation='version' if self.path == '/deploy' else 'configuration', error=type(error).__name__)
         except (ValueError, TypeError, KeyError):
             status, result = 400, {'error': 'Invalid deployment request'}
+            raw = None
         except Exception as error:
-            status, result = 503, {'error': 'Handoff failed; previous deployment retained. Check deployment audit.'}
+            status, result = 503, {'error': GENERIC_FAILURE}
+            raw = None
             audit('failed', operation='version' if self.path == '/deploy' else 'configuration', error=type(error).__name__)
-        raw = json.dumps(result).encode()
-        self.send_response(status)
-        self.send_header('Content-Type', 'application/json')
-        self.send_header('Content-Length', str(len(raw)))
-        self.end_headers()
-        self.wfile.write(raw)
+        self.reply(status, json.dumps(result).encode() if raw is None else raw)
 
 
 def initialize():

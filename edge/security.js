@@ -103,7 +103,7 @@ export class Security {
       this.monitor.add({ type: 'alert', service: 'catch-all', ...alertDetails(a, engine.decisions ?? []),
         severity: 'warning', crowdsecAlertId: this.lastAlert });
     }
-    const summary = this.summary(bounds);
+    const summary = await this.archive.read('securitySummary', bounds);
     const bans = (engine.decisions ?? []).filter((d) => d.type === 'ban');
     const observedBans = new Set(summary.decisions.filter((d) => bans.some((ban) => ban.value === d.ip)).map((d) => d.ip)).size;
     const releases = new Map(this.archive.db.prepare(`SELECT json_extract(data,'$.source') AS ip, MAX(time) AS time
@@ -120,37 +120,7 @@ export class Security {
           expires: ban?.duration ?? null };
       }) };
   }
-  summary({ from = new Date(Date.now() - 86400000).toISOString(), to = new Date().toISOString() } = {}) {
-    this.archive.flush();
-    const where = `FROM logs WHERE kind='traffic' AND time>=? AND time<? AND json_extract(data,'$.securityInspected')=1`;
-    const rows = this.archive.db.prepare(`SELECT json_extract(data,'$.securityAction') AS action,
-      json_extract(data,'$.securityEngine') AS engine, COUNT(*) AS count ${where} GROUP BY action,engine`).all(from, to);
-    const counts = { blocked: 0, detected: 0, inspected: 0, sources: { WAF: 0, Behavior: 0, Reputation: 0, Availability: 0 } };
-    for (const row of rows) {
-      counts.inspected += row.count;
-      if (row.engine !== 'Availability' && ['Blocked', 'Detected'].includes(row.action)) counts.detected += row.count;
-      if (row.action === 'Blocked') { counts.blocked += row.count; counts.sources[row.engine] = row.count + (counts.sources[row.engine] ?? 0); }
-    }
-    const buckets = Array.from({ length: 36 }, () => ({ blocked: 0, total: 0 }));
-    for (const row of this.archive.db.prepare(`SELECT CAST((julianday(time)-julianday(?))/(julianday(?)-julianday(?))*36 AS INTEGER) AS bucket,
-      COUNT(*) AS total, SUM(json_extract(data,'$.securityAction')='Blocked') AS blocked ${where}
-      GROUP BY bucket`).all(from, to, from, from, to)) {
-      const bucket = buckets[Math.max(0, Math.min(35, row.bucket))];
-      bucket.total += row.total; bucket.blocked += row.blocked;
-    }
-    const decisions = this.archive.db.prepare(`SELECT data, MAX(time) AS time,
-      SUM(json_extract(data,'$.securityAction')='Blocked') AS requests ${where}
-      AND json_extract(data,'$.securityAction') IN ('Blocked','Detected') GROUP BY json_extract(data,'$.source'), json_extract(data,'$.securityEngine'), json_extract(data,'$.securityReason') ORDER BY time DESC LIMIT 100`)
-      .all(from, to).map((row) => {
-        const d = JSON.parse(row.data); let host = d.service;
-        try { host = new URL(d.url).hostname; } catch {}
-        return { id: `${d.source}:${d.securityEngine}:${d.securityReason}`, ip: d.source, action: d.securityAction, engine: d.securityEngine,
-          method: d.method,
-          reason: d.securityReason || 'CrowdSec match', rule: d.securityReason || 'CrowdSec match',
-          host, path: d.url ?? '', requests: row.requests, time: row.time };
-      });
-    return { counts, buckets, decisions };
-  }
+  summary(bounds) { return this.archive.securitySummary(bounds); }
 }
 function sameIP(a, b) {
   // URL canonicalization normalizes equivalent IPv6 spellings without trusting forwarded headers.

@@ -52,7 +52,7 @@ function publishUpdate(type) {
   const timer = setTimeout(() => {
     updateTimers.delete(type);
     for (const client of eventClients) client.write(`event: ${type}\ndata: {}\n\n`);
-  }, 250);
+  }, type === 'logs' ? 2000 : 250);
   updateTimers.set(type, timer);
   timer.unref();
 }
@@ -315,11 +315,11 @@ const server = http.createServer({ maxHeaderSize: 8192 }, async (req, res) => {
       json(res, await security.admin('/update', {})); return;
     }
     if (logURL.pathname === '/logs' && req.method === 'GET') {
-      json(res, logArchive.history(logQuery(logURL.searchParams)));
+      json(res, await logArchive.read('history', logQuery(logURL.searchParams)));
       return;
     }
     if (logURL.pathname === '/log-summary' && req.method === 'GET') {
-      json(res, logArchive.summary(logQuery(logURL.searchParams)));
+      json(res, await logArchive.read('summary', logQuery(logURL.searchParams)));
       return;
     }
     if (logURL.pathname === '/alerts' && req.method === 'GET') {

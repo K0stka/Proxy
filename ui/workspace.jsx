@@ -1,5 +1,5 @@
 import { Button } from './controls.jsx';
-import { Alert, Paper, NavLink, Menu, Skeleton, Switch, Tooltip } from '@mantine/core';
+import { Alert, Paper, NavLink, Menu, Switch, Tooltip } from '@mantine/core';
 import React, { useState, useEffect, useRef } from 'react';
 import {
   Waypoints,
@@ -31,16 +31,39 @@ import {
   visibleServicePorts,
   serviceProxies,
 } from './routes.js';
-import { RouteWizard } from './wizards.jsx';
+import { ConfirmDialog } from './dialog.jsx';
+import Folders from './folders.jsx';
 import Settings from './settings.jsx';
-import Modal from './dialog.jsx';
-import Folders, { FolderWizard } from './folders.jsx';
-import DomainWizard from './domains-wizard.jsx';
-import Monitoring from './monitoring.jsx';
-import Security from './security.jsx';
 import { useNavigation } from './navigation.js';
 import { formatDateTime as when } from './date-time.js';
-import { subscribeUpdates } from './events.js';
+import { mutate, reload, useRemembered, useResource } from './resource.js';
+import { ListSkeleton, LoadError, lazyView } from './status.jsx';
+const WizardFallback = () => <main><ListSkeleton label="Loading form" /></main>;
+const Monitoring = lazyView(() => import('./monitoring.jsx'));
+const Security = lazyView(() => import('./security.jsx'));
+const RouteWizard = lazyView(() => import('./wizards.jsx'), () => <WizardFallback />);
+const FolderWizard = lazyView(() => import('./folder-wizard.jsx'), () => <WizardFallback />);
+const DomainWizard = lazyView(() => import('./domains-wizard.jsx'), () => <WizardFallback />);
+const lazyPages = [Monitoring, Security, RouteWizard, FolderWizard, DomainWizard];
+const preload = { Logs: Monitoring, Security };
+export const loadState = async (signal) => {
+  const next = await api('/state', { signal });
+  return {
+    ...next,
+    routes: next.routes.toSorted(byName),
+    sites: next.sites.toSorted(byName),
+    domains: next.domains.toSorted(byName),
+    discovery: {
+      ...next.discovery,
+      servers: next.discovery.servers.toSorted(byName),
+      services: next.discovery.services.toSorted(byName),
+    },
+  };
+};
+const loadSites = async (signal) => {
+  const next = await api('/sites', { signal });
+  return { ...next, folders: next.folders.toSorted(byName) };
+};
 const icons = {
   http: Globe,
   static: FolderOpen,
@@ -48,87 +71,67 @@ const icons = {
   tcp: Cable,
   udp: Radio,
 };
-export default function Workspace({ onLogout }) {
+export default function Workspace({ onLogout, ready = true }) {
   const { page, setPage, wizard, setWizard } = useNavigation();
-  const [state, setState] = useState(null),
-    [filter, setFilter] = useState('all'),
+  const [filter, setFilter] = useRemembered('routes:filter', 'all'),
     [confirmation, setConfirmation] = useState(null),
-    [working, setWorking] = useState(false),
-    [catalog, setCatalog] = useState({
-      folders: [],
-      error: null,
-    });
+    // Optimistic route changes, laid over the server state until it confirms them.
+    [pending, setPending] = useState({}),
+    [working, setWorking] = useState({});
   const report = useToast();
   const content = useRef(null);
-  async function refresh() {
-    try {
-      const next = await api('/state');
-      setState({
-        ...next,
-        routes: next.routes.toSorted(byName),
-        sites: next.sites.toSorted(byName),
-        domains: next.domains.toSorted(byName),
-        discovery: {
-          ...next.discovery,
-          servers: next.discovery.servers.toSorted(byName),
-          services: next.discovery.services.toSorted(byName),
-        },
-      });
-    } catch (e) {
-      if (e.status === 401) onLogout();
-      else report(e.message, true);
-    }
-  }
-  async function loadFolders() {
-    try {
-      const next = await api('/sites');
-      setCatalog({ ...next, folders: next.folders.toSorted(byName) });
-    } catch (e) {
-      setCatalog({
-        folders: [],
-        error: e.message,
-      });
-    }
-  }
+  const stateResource = useResource('state', loadState, { events: ['state'] });
+  const sites = useResource('sites', loadSites, { events: ['state'], enabled: page === 'Folders' });
+  const state = ready ? stateResource.data : undefined;
+  const refresh = stateResource.reload;
   useEffect(() => {
-    refresh();
-    return subscribeUpdates(refresh, 'state');
+    const idle = window.requestIdleCallback ?? ((task) => setTimeout(task, 800));
+    idle(() => lazyPages.forEach((view) => view.preload()));
   }, []);
   useEffect(() => {
     content.current?.scrollTo({
       top: 0,
       behavior: 'instant',
     });
-    if (page === 'Folders') loadFolders();
   }, [page, wizard]);
-  async function action(route, op) {
-    setWorking(true);
+  // One flag per action, so other rows and buttons stay usable.
+  async function perform(key, task) {
+    setWorking((old) => ({ ...old, [key]: true }));
     try {
-      await api(`/routes/${route.id}/${op}`, {
-        method: 'POST',
-      });
-      await refresh();
-      report(op === 'disable' ? 'Proxy disabled' : 'Proxy enabled');
+      await task();
     } catch (e) {
       report(e.message, true);
     } finally {
-      setWorking(false);
+      setWorking(({ [key]: _done, ...rest }) => rest);
     }
   }
-  async function remove() {
-    setWorking(true);
+  async function change(route, patch, request, apply, message) {
+    setPending((old) => ({ ...old, [route.id]: patch }));
     try {
-      await api(`/routes/${confirmation.id}`, {
-        method: 'DELETE',
-      });
-      setConfirmation(null);
-      await refresh();
-      report('Route deleted');
+      await request();
+      mutate('state', (old) => ({ ...old, routes: apply(old.routes) }));
+      report(message);
     } catch (e) {
       report(e.message, true);
-    } finally {
-      setWorking(false);
     }
+    // Success is now in the cache; on failure the cache still has the old row, which rolls it back.
+    setPending(({ [route.id]: _done, ...rest }) => rest);
+    refresh();
+  }
+  function action(route, op) {
+    const published = op === 'publish';
+    return change(route, { published },
+      () => api(`/routes/${route.id}/${op}`, { method: 'POST' }),
+      (routes) => routes.map((r) => (r.id === route.id ? { ...r, published } : r)),
+      published ? 'Proxy enabled' : 'Proxy disabled');
+  }
+  function remove() {
+    const route = confirmation;
+    setConfirmation(null);
+    return change(route, { deleted: true },
+      () => api(`/routes/${route.id}`, { method: 'DELETE' }),
+      (routes) => routes.filter((r) => r.id !== route.id),
+      'Route deleted');
   }
   function connect(service, port) {
     setWizard({
@@ -151,21 +154,26 @@ export default function Workspace({ onLogout }) {
     });
   }
   async function saved(message) {
+    await Promise.all([refresh(), reload('sites')]);
     setWizard(null);
-    await refresh();
     report(message);
-    content.current?.scrollTo({
-      top: 0,
-      behavior: 'instant',
-    });
   }
+  const shell = (children) => (
+    <Shell page={page} setPage={setPage} content={content} onSignOut={() => perform('signout', async () => {
+      await api('/auth/logout', { method: 'POST' });
+      onLogout();
+    })}>
+      {children}
+    </Shell>
+  );
   if (!state)
-    return (
-      <div className="workspace-loading" aria-label="Loading workspace">
-        <Skeleton height={42} width="35%" radius="md" />
-        <Skeleton height={110} radius="md" />
-        <div><Skeleton height={180} radius="md" /><Skeleton height={180} radius="md" /></div>
-      </div>
+    return shell(
+      <main>
+        <div className="page-heading"><h1>{page}</h1></div>
+        {stateResource.error
+          ? <LoadError title="Could not load the workspace." error={stateResource.error} onRetry={refresh} busy={stateResource.fetching} />
+          : <ListSkeleton rows={4} label="Loading workspace" />}
+      </main>,
     );
   let flow = null;
   if (wizard?.kind === 'route')
@@ -183,10 +191,7 @@ export default function Workspace({ onLogout }) {
       <FolderWizard
         initial={wizard.initial}
         onClose={() => setWizard(null)}
-        onSaved={async (message) => {
-          await saved(message);
-          await loadFolders();
-        }}
+        onSaved={saved}
       />
     );
   if (wizard?.kind === 'domains')
@@ -199,66 +204,15 @@ export default function Workspace({ onLogout }) {
       />
     );
   const edgeReady = state.edge.available === true;
+  const routes = state.routes
+    .filter((r) => !pending[r.id]?.deleted)
+    .map((r) => (pending[r.id] ? { ...r, ...pending[r.id] } : r));
+  const changing = Object.keys(pending).length > 0;
   const portServices = state.discovery.services
     .map((service) => ({ ...service, ports: visibleServicePorts(service) }))
     .filter((service) => service.ports.length > 0);
-  return (
-    <div className="app-shell">
-      <aside className="sidebar">
-        <div className="brand">
-          <span className="brand-mark">
-            <Waypoints />
-          </span>
-          Proxy
-        </div>
-        <nav aria-label="Main navigation">
-          {[
-            ['Routes', Waypoints],
-            ['Services', Server],
-            ['Folders', FolderOpen],
-            ['Domains', Globe],
-            ['Logs', Activity],
-            ['Security', ShieldCheck],
-            ['Settings', SettingsIcon],
-          ].map(([name, Icon]) => (
-            <NavLink
-              component="button"
-              type="button"
-              key={name}
-              className={name === 'Settings' ? 'desktop-settings' : name === 'Security' ? 'security-nav' : undefined}
-              label={name}
-              leftSection={<Icon size={18} />}
-              active={page === name}
-              aria-current={page === name ? 'page' : undefined}
-              onClick={() => setPage(name)}
-            />
-          ))}
-        </nav>
-        <div className="sidebar-bottom">
-          <Button className="text-button phone-settings" aria-label="Settings"
-            aria-current={page === 'Settings' ? 'page' : undefined} onClick={() => setPage('Settings')}>
-            <SettingsIcon size={18} />
-          </Button>
-          <Button
-            className="text-button"
-            aria-label="Sign out"
-            onClick={async () => {
-              try {
-                await api('/auth/logout', {
-                  method: 'POST',
-                });
-                onLogout();
-              } catch (e) {
-                report(e.message, true);
-              }
-            }}
-          >
-            <LogOut size={14} />
-            <span>Sign out</span>
-          </Button>
-        </div>
-      </aside>
-      <div className="workspace" ref={content}>
+  return shell(
+    <>
         {flow ?? (
           <main className={page === 'Settings' ? 'settings-main' : undefined}>
             <div className="page-heading">
@@ -321,31 +275,21 @@ export default function Workspace({ onLogout }) {
                 <Button
                   className="secondary"
                   aria-label="Refresh"
-                  disabled={working}
-                  onClick={async () => {
-                    setWorking(true);
-                    try {
-                      if (page === 'Folders') await loadFolders();
-                      else {
-                        await api('/discovery/refresh', {
-                          method: 'POST',
-                        });
-                        await refresh();
-                      }
-                    } catch (e) {
-                      report(e.message, true);
-                    } finally {
-                      setWorking(false);
-                    }
-                  }}
+                  loading={working.refresh}
+                  onClick={() => perform('refresh', async () => {
+                    if (page === 'Folders') return sites.reload();
+                    await api('/discovery/refresh', { method: 'POST' });
+                    await refresh();
+                  })}
                 >
                   <RefreshCw size={15} />
                   <span>Refresh</span>
                 </Button>
               )}
             </div>
-            {page === 'Logs' && <Monitoring state={state} onLogout={onLogout} view="traffic" />}
-            {page === 'Security' && <Security state={state} onLogout={onLogout} />}
+            <LoadError title="Showing the last known data." error={stateResource.error} onRetry={refresh} busy={stateResource.fetching} />
+            {page === 'Logs' && <Monitoring state={state} view="traffic" />}
+            {page === 'Security' && <Security state={state} />}
             {state.edge.error && (
               <Alert className="notice error" role="alert" color="red" variant="light">
                 {state.edge.error}
@@ -356,26 +300,16 @@ export default function Workspace({ onLogout }) {
                 Edge unavailable
               </Alert>
             )}
-            {edgeReady && !state.edge.inSync && (
+            {edgeReady && !state.edge.inSync && !changing && (
               <Alert className="notice error" role="alert" color="red" variant="light">
                 Configuration out of sync.
                 <Button
-                  className="secondary"
-                  aria-label="Refresh"
-                  disabled={working}
-                  onClick={async () => {
-                    setWorking(true);
-                    try {
-                      await api('/reconcile', {
-                        method: 'POST',
-                      });
-                      await refresh();
-                    } catch (e) {
-                      report(e.message, true);
-                    } finally {
-                      setWorking(false);
-                    }
-                  }}
+                  className="secondary small"
+                  loading={working.reconcile}
+                  onClick={() => perform('reconcile', async () => {
+                    await api('/reconcile', { method: 'POST' });
+                    await refresh();
+                  })}
                 >
                   Retry
                 </Button>
@@ -384,14 +318,15 @@ export default function Workspace({ onLogout }) {
             {page === 'Routes' && (
               <>
                 <div className="route-list">
-                  {state.routes
+                  {routes
                     .filter((r) => filter === 'all' || r.kind === filter)
                     .map((route) => {
                       const Icon = icons[route.kind];
                       const forwarding = ['tcp', 'udp'].includes(route.kind);
                       return (
                         <Paper
-                          className={`route-row ${route.published ? 'proxy-enabled' : 'proxy-disabled'}`}
+                          className={`route-row ${route.published ? 'proxy-enabled' : 'proxy-disabled'}${pending[route.id] ? ' is-pending' : ''}`}
+                          aria-busy={Boolean(pending[route.id])}
                           key={route.id}
                           component="article"
                           withBorder={true}
@@ -423,7 +358,7 @@ export default function Workspace({ onLogout }) {
                           <div className="route-footer">
                             <Switch
                               checked={route.published}
-                              disabled={working || !edgeReady}
+                              disabled={Boolean(pending[route.id]) || !edgeReady}
                               aria-label={`${route.published ? 'Disable' : 'Enable'} ${route.name}`}
                               onChange={() => action(route, route.published ? 'disable' : 'publish')}
                             />
@@ -446,7 +381,7 @@ export default function Workspace({ onLogout }) {
                                 <Button
                                   className="icon-button"
                                   color="red.6"
-                                  disabled={working || (route.published && !edgeReady)}
+                                  disabled={Boolean(pending[route.id]) || (route.published && !edgeReady)}
                                   onClick={() => setConfirmation(route)}
                                   aria-label={`Delete ${route.name}`}
                                 >
@@ -458,7 +393,7 @@ export default function Workspace({ onLogout }) {
                         </Paper>
                       );
                     })}
-                  {!state.routes.some((r) => filter === 'all' || r.kind === filter) && (
+                  {!routes.some((r) => filter === 'all' || r.kind === filter) && (
                     <div className="empty-state">
                       <Waypoints size={28} />
                       <h2>No routes</h2>
@@ -552,7 +487,7 @@ export default function Workspace({ onLogout }) {
             {page === 'Folders' && (
               <div className="folders-layout">
                 <Folders
-                  catalog={catalog}
+                  resource={sites}
                   onEdit={(initial) =>
                     setWizard({
                       kind: 'folder',
@@ -560,8 +495,7 @@ export default function Workspace({ onLogout }) {
                     })
                   }
                   onSaved={async (message) => {
-                    await refresh();
-                    await loadFolders();
+                    await Promise.all([refresh(), sites.reload()]);
                     report(message);
                   }}
                 />
@@ -627,19 +561,11 @@ export default function Workspace({ onLogout }) {
                       <Button
                         className="icon-button"
                         aria-label={`Check certificate for ${d.name}`}
-                        onClick={async () => {
-                          try {
-                            await api('/certificates/retry', {
-                              method: 'POST',
-                              body: {
-                                domain: d.name,
-                              },
-                            });
-                            report('Check queued');
-                          } catch (e) {
-                            report(e.message, true);
-                          }
-                        }}
+                        loading={working[`check:${d.name}`]}
+                        onClick={() => perform(`check:${d.name}`, async () => {
+                          await api('/certificates/retry', { method: 'POST', body: { domain: d.name } });
+                          report('Check queued');
+                        })}
                       >
                         <RefreshCw size={17} />
                       </Button>
@@ -647,16 +573,7 @@ export default function Workspace({ onLogout }) {
                         className="icon-button"
                         color="red.6"
                         aria-label={`Delete ${d.name}`}
-                        onClick={async () => {
-                          try {
-                            await api(`/domains/${encodeURIComponent(d.name)}`, {
-                              method: 'DELETE',
-                            });
-                            await refresh();
-                          } catch (e) {
-                            report(e.message, true);
-                          }
-                        }}
+                        onClick={() => setConfirmation({ domain: d.name })}
                       >
                         <Trash2 size={15} />
                       </Button>
@@ -675,20 +592,72 @@ export default function Workspace({ onLogout }) {
             )}
           </main>
         )}
-      </div>
-      {confirmation && (
-        <Modal title="Delete route?" onClose={() => !working && setConfirmation(null)}>
-          <p>{confirmation.name}</p>
-          <div className="dialog-actions">
-            <Button className="secondary" disabled={working} onClick={() => setConfirmation(null)}>
-              Cancel
-            </Button>
-            <Button className="primary" disabled={working} onClick={remove}>
-              {working ? 'Deleting…' : 'Delete'}
-            </Button>
-          </div>
-        </Modal>
+      {confirmation?.domain && (
+        <ConfirmDialog title="Delete domain?" subject={confirmation.domain} busy={working.domain}
+          onCancel={() => setConfirmation(null)}
+          onConfirm={() => perform('domain', async () => {
+            await api(`/domains/${encodeURIComponent(confirmation.domain)}`, { method: 'DELETE' });
+            await refresh();
+            setConfirmation(null);
+            report('Domain deleted');
+          })} />
       )}
+      {confirmation && !confirmation.domain && (
+        <ConfirmDialog title="Delete route?" subject={confirmation.name}
+          onCancel={() => setConfirmation(null)} onConfirm={remove} />
+      )}
+    </>,
+  );
+}
+function Shell({ page, setPage, content, onSignOut, children }) {
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
+        <div className="brand">
+          <span className="brand-mark">
+            <Waypoints />
+          </span>
+          Proxy
+        </div>
+        <nav aria-label="Main navigation">
+          {[
+            ['Routes', Waypoints],
+            ['Services', Server],
+            ['Folders', FolderOpen],
+            ['Domains', Globe],
+            ['Logs', Activity],
+            ['Security', ShieldCheck],
+            ['Settings', SettingsIcon],
+          ].map(([name, Icon]) => (
+            <NavLink
+              component="button"
+              type="button"
+              key={name}
+              className={name === 'Settings' ? 'desktop-settings' : name === 'Security' ? 'security-nav' : undefined}
+              label={name}
+              leftSection={<Icon size={18} />}
+              active={page === name}
+              aria-current={page === name ? 'page' : undefined}
+              onPointerEnter={() => preload[name]?.preload()}
+              onFocus={() => preload[name]?.preload()}
+              onClick={() => setPage(name)}
+            />
+          ))}
+        </nav>
+        <div className="sidebar-bottom">
+          <Button className="text-button phone-settings" aria-label="Settings"
+            aria-current={page === 'Settings' ? 'page' : undefined} onClick={() => setPage('Settings')}>
+            <SettingsIcon size={18} />
+          </Button>
+          <Button className="text-button" aria-label="Sign out" onClick={onSignOut}>
+            <LogOut size={14} />
+            <span>Sign out</span>
+          </Button>
+        </div>
+      </aside>
+      <div className="workspace" ref={content}>
+        {children}
+      </div>
     </div>
   );
 }

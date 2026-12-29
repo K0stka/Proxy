@@ -6,7 +6,7 @@ A private routing workspace for a public VPS and home services connected through
 - Static websites from mounted folders, file filters and full-page setup wizards.
 - Running containers and published ports discovered through one Komodo Core.
 - Multiple domains, Cloudflare DNS-01 wildcard certificates, automatic renewal.
-- Shared 404/500/502 pages, passkeys, persistent drafts, explicit publishing, tested reloads and rollback.
+- Shared 404/500/502/504 pages for unreachable backends and default or empty backend errors (applications keep their own error responses), passkeys, persistent drafts, explicit publishing, tested reloads and rollback.
 
 ## CrowdSec protection
 

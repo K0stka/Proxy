@@ -235,7 +235,10 @@ proxy_connect_timeout 5s;
 proxy_read_timeout ${r.timeout}s;
 proxy_send_timeout ${r.timeout}s;
 proxy_buffering off;
-proxy_intercept_errors on;
+proxy_intercept_errors off;
+set $proxy_error_pages ${quote(directory)};
+header_filter_by_lua_file /app/edge/error-pages.lua;
+body_filter_by_lua_file /app/edge/error-pages.lua;
 ${r.upstreamTLS ? `proxy_ssl_server_name on; proxy_ssl_name ${r.upstreamServerName}; proxy_ssl_verify on; proxy_ssl_verify_depth 4; proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;` : ''}
 }`
 }

@@ -27,7 +27,7 @@ export async function logPage(archive, edge, query, cursor = {}, { strict = fals
   const control = archive.history({ ...query, before: cursor.control?.id ?? null, beforeTime: cursor.control?.time ?? null });
   let traffic, edgeAvailable = true;
   try {
-    traffic = await edge(`/logs?${logParameters(query, cursor.edge)}`, { timeout: 5000 });
+    traffic = await edge(`/logs?${logParameters(query, cursor.edge)}`, { timeout: 15000 });
     if (!Array.isArray(traffic.events)) throw new Problem(502, 'Edge logs unavailable');
   }
   catch (e) { if (strict) throw e; edgeAvailable = false; traffic = { events: [], next: null }; }
@@ -43,7 +43,7 @@ export async function logView(archive, edge, params, filters) {
   const query = filteredLogQuery(params, filters), cursor = logCursor(params.get('cursor'));
   const page = await logPage(archive, edge, query, cursor);
   let traffic = null;
-  try { traffic = await edge(`/log-summary?${logParameters(query)}`, { timeout: 5000 }); } catch {}
+  try { traffic = await edge(`/log-summary?${logParameters(query)}`, { timeout: 15000 }); } catch {}
   const control = archive.summary(query), summary = traffic ?? { ...control,
     buckets: control.buckets.map((b) => ({ ...b, count: 0, alerts: 0, requests: 0, success: 0, clientErrors: 0, serverErrors: 0 })),
     totals: { count: 0, alerts: 0, requests: 0, success: 0, clientErrors: 0, serverErrors: 0 } };

@@ -1,5 +1,7 @@
 import { samePorts } from '../shared/ports.js';
 import http from 'node:http';
+import { gzip, brotliCompress, constants as zlib } from 'node:zlib';
+import { promisify } from 'node:util';
 import { readFile, mkdir, writeFile, rename } from 'node:fs/promises';
 import { join, resolve, extname, sep } from 'node:path';
 import { randomUUID, randomBytes } from 'node:crypto';
@@ -29,7 +31,31 @@ import {
   safeTarget,
   safeAddress,
 } from '../shared/model.js';
-import { bodyJSON, json, unixRequest } from '../shared/http.js';
+import { bodyJSON, unixRequest } from '../shared/http.js';
+
+const gzipAsync = promisify(gzip), brotliAsync = promisify(brotliCompress);
+const compressible = new Set(['.js', '.css', '.svg', '.json', '.webmanifest']);
+
+function accepts(req, coding) {
+  return String(req.headers['accept-encoding'] ?? '').split(',').some((item) => {
+    const [name, ...params] = item.split(';').map((part) => part.trim().toLowerCase());
+    return name === coding && !params.some((param) => /^q=0(\.0*)?$/.test(param));
+  });
+}
+
+// Same response shape as the shared helper, gzipped when large enough to benefit.
+function json(res, value, status = 200) {
+  const body = JSON.stringify(value);
+  const headers = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' };
+  const send = (bytes) => { res.writeHead(status, headers); res.end(bytes); };
+  if (body.length < 1400) { send(body); return; }
+  headers.vary = 'Accept-Encoding';
+  if (!accepts(res.req, 'gzip')) { send(body); return; }
+  gzip(body, (error, compressed) => {
+    if (!error) headers['content-encoding'] = 'gzip';
+    send(error ? body : compressed);
+  });
+}
 
 export function createApp({
   policy,
@@ -51,6 +77,9 @@ export function createApp({
   distDir = resolve('dist'),
   auditLog = (record) => console.info(JSON.stringify(record)),
   notificationRequest = fetch,
+  eventTiming = { heartbeat: 20000, retry: 1000, maxRetry: 30000 },
+  statusTiming = { fresh: 3000, stale: 30000 },
+  errorLog = (message) => console.error(message),
 }) {
   const deployment = { origin: policy.origin, ingressIPs: policy.ingressIPs };
   const eventClients = new Set();
@@ -103,7 +132,38 @@ export function createApp({
       sites: [...old.sites.filter((site) => site.directory !== previous), spec],
     });
   }
-  async function apply(next, nextPolicy = policy) {
+  // Edge status is cached so /api/state does not wait on a slow or busy edge.
+  // Anything that changes the edge drops it; inSync is always computed per request.
+  let statusCache = null, statusPending = null, statusGeneration = 0;
+  const invalidateStatus = () => { statusGeneration++; statusCache = statusPending = null; };
+  function refreshStatus() {
+    if (statusPending) return statusPending;
+    const generation = statusGeneration;
+    const pending = (async () => {
+      let value;
+      try { value = await edge('/status', { timeout: 1500 }); }
+      catch { value = { available: false }; }
+      if (generation === statusGeneration) {
+        const summary = (status) => JSON.stringify([status.available, status.hash, status.policyHash, status.error, status.readyDomains]);
+        const changed = statusCache && summary(statusCache.value) !== summary(value);
+        statusCache = { value, time: Date.now() };
+        if (changed) publishUpdate('state');
+      }
+      return value;
+    })().finally(() => { if (statusPending === pending) statusPending = null; });
+    return statusPending = pending;
+  }
+  async function edgeState() {
+    const cached = statusCache, age = cached ? Date.now() - cached.time : Infinity;
+    if (age >= statusTiming.stale) return refreshStatus();
+    if (age >= statusTiming.fresh) refreshStatus();
+    return cached.value;
+  }
+  async function apply(next, nextPolicy = policy, expected) {
+    try { return await applyChange(next, nextPolicy, expected); }
+    finally { invalidateStatus(); }
+  }
+  async function applyChange(next, nextPolicy, expected) {
     next = validateSnapshot(nextPolicy, next);
     const old = store.snapshot(),
       oldPolicy = policy;
@@ -112,7 +172,8 @@ export function createApp({
       result = await edge('/apply', {
         method: 'POST',
         body: { ...next, settings: settingsFromPolicy(nextPolicy),
-          expectedHash: snapshotHash(old), expectedPolicyHash: policyHash(oldPolicy) },
+          expectedHash: expected?.hash ?? snapshotHash(old),
+          expectedPolicyHash: expected?.policyHash ?? policyHash(oldPolicy) },
         timeout: 35000,
       });
     } catch (error) {
@@ -189,6 +250,51 @@ export function createApp({
       }),
     );
   }
+  const compressedAssets = new Map();
+  function compressedAsset(path, bytes, coding) {
+    const key = `${coding}:${path}`;
+    if (!compressedAssets.has(key)) {
+      const result = coding === 'br'
+        ? brotliAsync(bytes, { params: { [zlib.BROTLI_PARAM_QUALITY]: 11, [zlib.BROTLI_PARAM_SIZE_HINT]: bytes.length } })
+        : gzipAsync(bytes, { level: 9 });
+      compressedAssets.set(key, result);
+      result.catch(() => compressedAssets.delete(key));
+    }
+    return compressedAssets.get(key);
+  }
+  // Keeps the browser stream open while the edge stream is refused or restarting.
+  function relayEvents(res) {
+    let upstream, timer, delay = eventTiming.retry, connected = false, interrupted = false;
+    const heartbeat = setInterval(() => { if (!connected) res.write(': keep-alive\n\n'); }, eventTiming.heartbeat);
+    const connect = () => {
+      upstream = http.request({ socketPath: edgeSocket, path: '/events' }, (stream) => {
+        stream.on('error', () => {});
+        if (stream.statusCode !== 200) { upstream.destroy(); return; }
+        connected = true; delay = eventTiming.retry;
+        stream.pipe(res, { end: false });
+        if (interrupted) {
+          // Events may have been missed while disconnected.
+          interrupted = false; invalidateStatus();
+          res.write('event: state\ndata: {}\n\n');
+        }
+      });
+      upstream.on('error', () => {});
+      upstream.on('close', () => {
+        if (res.destroyed) return;
+        // Terminate any partially relayed event before writing anything else.
+        if (connected) { res.write('\n\n'); invalidateStatus(); }
+        connected = false; interrupted = true;
+        timer = setTimeout(connect, delay);
+        delay = Math.min(delay * 2, eventTiming.maxRetry);
+      });
+      upstream.end();
+    };
+    res.on('close', () => {
+      clearInterval(heartbeat); clearTimeout(timer);
+      eventClients.delete(res); upstream.destroy();
+    });
+    connect();
+  }
   const server = http.createServer({ maxHeaderSize: 16384 }, async (req, res) => {
     const styleNonce = randomBytes(18).toString('base64');
     res.setHeader('x-content-type-options', 'nosniff');
@@ -248,14 +354,7 @@ export function createApp({
         if (path === '/api/events' && req.method === 'GET') {
           res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache, no-transform', connection: 'keep-alive' });
           res.write(': connected\n\n'); eventClients.add(res);
-          const upstream = http.request({ socketPath: edgeSocket, path: '/events' }, (stream) => {
-            if (stream.statusCode !== 200) { res.end(); return; }
-            stream.pipe(res);
-            stream.on('error', () => res.destroy());
-          });
-          upstream.on('error', () => res.destroy());
-          res.on('close', () => { eventClients.delete(res); upstream.destroy(); });
-          upstream.end(); return;
+          relayEvents(res); return;
         }
         if (path === '/api/security' && req.method === 'GET') {
           // Reuse log period validation, including the 32-day ceiling.
@@ -306,7 +405,7 @@ export function createApp({
         if (path === '/api/logs' && req.method === 'GET') {
           const query = logQuery(url.searchParams), component = url.searchParams.get('component') ?? 'edge';
           if (!['edge', 'control'].includes(component)) throw new Problem(400, 'Invalid log component');
-          json(res, component === 'control' ? archive.history(query) : await edge(`/logs?${logParameters(query)}`, { timeout: 3000 }));
+          json(res, component === 'control' ? archive.history(query) : await edge(`/logs?${logParameters(query)}`, { timeout: 15000 }));
           return;
         }
         if (path === '/api/notifications/discord' && req.method === 'GET') {
@@ -329,12 +428,7 @@ export function createApp({
           return;
         }
         if (path === '/api/state' && req.method === 'GET') {
-          let edgeStatus;
-          try {
-            edgeStatus = await edge('/status', { timeout: 1500 });
-          } catch {
-            edgeStatus = { available: false };
-          }
+          const edgeStatus = { ...await edgeState() };
           edgeStatus.inSync =
             edgeStatus.available === true &&
             edgeStatus.hash === snapshotHash(store.snapshot()) &&
@@ -576,7 +670,12 @@ export function createApp({
         }
         if (path === '/api/reconcile' && req.method === 'POST') {
           await bodyJSON(req);
-          json(res, await serial(() => apply(store.snapshot())));
+          json(res, await serial(async () => {
+            // Drift means the edge no longer matches the saved hashes; expect what is live.
+            let live;
+            try { live = await edge('/status', { timeout: 5000 }); } catch {}
+            return apply(store.snapshot(), policy, live);
+          }));
           return;
         }
         if (path === '/api/certificates/retry' && req.method === 'POST') {
@@ -611,9 +710,20 @@ export function createApp({
         bytes = await readFile(destination);
         if (isDocument) bytes = Buffer.from(bytes.toString('utf8').replaceAll('__PROXY_STYLE_NONCE__', styleNonce));
       } catch {
-        throw new Problem(404, 'Build the interface with npm run build first');
+        // A tab left open across an upgrade requests assets that no longer exist.
+        throw new Problem(404, isDocument ? 'Build the interface with npm run build first' : 'Not found');
+      }
+      const headers = {};
+      if (isAsset && compressible.has(extname(destination))) {
+        headers.vary = 'Accept-Encoding';
+        const coding = ['br', 'gzip'].find((value) => accepts(req, value));
+        if (coding) {
+          bytes = await compressedAsset(destination, bytes, coding);
+          headers['content-encoding'] = coding;
+        }
       }
       res.writeHead(200, {
+        ...headers,
         'content-type':
           {
             '.js': 'text/javascript',
@@ -627,6 +737,11 @@ export function createApp({
       });
       res.end(bytes);
     } catch (e) {
+      // Messages can carry request data or secrets, so log only the type, code and stack frames.
+      if (!(e instanceof Problem)) errorLog([
+        `Request failed: ${req.method} ${req.url.split('?')[0]} ${e?.name ?? 'Error'}${e?.code ? ` ${e.code}` : ''}`,
+        ...String(e?.stack ?? '').split('\n').filter((line) => /^\s+at /.test(line)),
+      ].join('\n'));
       if (!res.headersSent)
         json(
           res,

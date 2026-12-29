@@ -1,113 +1,15 @@
 import { Button } from './controls.jsx';
-import { TextInput, Alert, Paper, Tooltip } from '@mantine/core';
+import { Paper, Tooltip } from '@mantine/core';
 import React, { useState } from 'react';
 import { FolderOpen, Pencil, Trash2, GitPullRequest } from 'lucide-react';
 import { api } from './api.js';
 import { useToast } from './toasts.jsx';
-import { blankSite } from './routes.js';
-import { SitePicker, Wizard } from './wizards.jsx';
-import { useNavigation, useWizardField } from './navigation.js';
-export function FolderWizard({ initial, onClose, onSaved }) {
-  const { step, setStep } = useNavigation();
-  const [value, setValue] = useWizardField('folder', initial ?? blankSite(''));
-  const [check, setCheck] = useState(null),
-    [busy, setBusy] = useState(false),
-    [error, setError] = useState('');
-  async function save() {
-    setBusy(true);
-    setError('');
-    try {
-      await api('/sites/config', {
-        method: 'PUT',
-        body: {
-          ...value,
-          ...(initial
-            ? {
-                previousDirectory: initial.directory,
-              }
-            : {}),
-        },
-      });
-      await onSaved('Folder saved');
-    } catch (e) {
-      if ([400, 409].includes(e.status)) setStep(0);
-      setError(e.message);
-    } finally {
-      setBusy(false);
-    }
-  }
-  return (
-    <Wizard
-      title={initial ? 'Edit folder' : 'Add folder'}
-      steps={['Folder', 'Review']}
-      step={step}
-      onStep={setStep}
-      onClose={onClose}
-      busy={busy}
-      onSubmit={save}
-      onValidate={() =>
-        api('/validate', {
-          method: 'POST',
-          body: {
-            kind: 'folder',
-            value,
-            previousDirectory: initial?.directory,
-          },
-        })
-      }
-      submitLabel="Save folder"
-      error={error}
-      canContinue={step > 0 || (Boolean(check) && check.directory === value.directory)}
-    >
-      {step === 0 ? (
-        <>
-          <TextInput
-            required
-            value={value.directory}
-            onChange={(e) =>
-              setValue((v) => ({
-                ...v,
-                directory: e.target.value,
-              }))
-            }
-            placeholder="websites/portfolio (no leading or trailing /)"
-            label={'Path inside /sites'}
-          />
-          <SitePicker
-            value={value}
-            onChange={setValue}
-            onStatus={setCheck}
-            editRules
-            fixedDirectory
-          />
-        </>
-      ) : (
-        <>
-          <dl className="review-list">
-            <div>
-              <dt>Path</dt>
-              <dd>/sites/{value.directory}</dd>
-            </div>
-            <div>
-              <dt>Only expose</dt>
-              <dd>{value.include.join(', ') || 'All files'}</dd>
-            </div>
-            <div>
-              <dt>Hide</dt>
-              <dd>{value.exclude.join(', ') || 'None'}</dd>
-            </div>
-            <div>
-              <dt>Files exposed</dt>
-              <dd>{check?.count}</dd>
-            </div>
-          </dl>
-          <p className="review-note">Updates every route using this folder.</p>
-        </>
-      )}
-    </Wizard>
-  );
-}
-export default function Folders({ catalog, onEdit, onSaved }) {
+import { ConfirmDialog } from './dialog.jsx';
+import { ListSkeleton, LoadError } from './status.jsx';
+export default function Folders({ resource, onEdit, onSaved }) {
+  const [removing, setRemoving] = useState(null);
+  const catalog = resource.data ?? { folders: [] };
+  const loadError = resource.error ?? (catalog.error ? { message: catalog.error } : null);
   const report = useToast();
   const [busy, setBusy] = useState(false);
   const [pulling, setPulling] = useState(null);
@@ -132,6 +34,7 @@ export default function Folders({ catalog, onEdit, onSaved }) {
         },
       });
       await onSaved('Folder removed');
+      setRemoving(null);
     } catch (e) {
       report(e.message, true);
     } finally {
@@ -140,12 +43,9 @@ export default function Folders({ catalog, onEdit, onSaved }) {
   }
   return (
     <section className="folders-section" aria-label="Folders">
-      {catalog.error && (
-        <Alert className="notice error" role="alert" color="red" variant="light">
-          {catalog.error}
-        </Alert>
-      )}
-      <div className="folder-grid">
+      <LoadError error={loadError} onRetry={resource.reload} busy={resource.fetching} />
+      {!resource.data && !resource.error && <ListSkeleton label="Loading folders" />}
+      {catalog.folders.length > 0 && <div className="folder-grid">
         {catalog.folders.map((folder) => (
           <Paper
             className="folder-card"
@@ -190,7 +90,7 @@ export default function Folders({ catalog, onEdit, onSaved }) {
                   aria-label={`Remove ${folder.directory}`}
                   color="red.6"
                   disabled={busy || Boolean(pulling)}
-                  onClick={() => remove(folder.directory)}
+                  onClick={() => setRemoving(folder.directory)}
                 >
                   <Trash2 size={17} />
                 </Button>
@@ -198,12 +98,16 @@ export default function Folders({ catalog, onEdit, onSaved }) {
             </div>
           </Paper>
         ))}
-      </div>
-      {!catalog.folders.length && !catalog.error && (
+      </div>}
+      {resource.data && !catalog.folders.length && !loadError && (
         <div className="empty-state">
           <FolderOpen size={28} />
           <h2>No folders configured</h2>
         </div>
+      )}
+      {removing && (
+        <ConfirmDialog title="Remove folder?" subject={`/sites/${removing}`} action="Remove"
+          note="Files stay on disk." busy={busy} onCancel={() => setRemoving(null)} onConfirm={() => remove(removing)} />
       )}
     </section>
   );

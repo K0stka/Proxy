@@ -49,12 +49,27 @@ test('HTTPS sanitizes headers, verifies TLS and always uses shared gateway error
     'proxy_ssl_verify on;',
     'proxy_set_header Upgrade $http_upgrade;',
     'proxy_buffering off;',
-    'proxy_intercept_errors on;',
+    'proxy_intercept_errors off;',
+    'set $proxy_error_pages "/runtime/rev-test";',
+    'header_filter_by_lua_file /app/edge/error-pages.lua;',
+    'body_filter_by_lua_file /app/edge/error-pages.lua;',
     'error_page 502 /_proxy/error-documents/502;',
     'error_page 504 /_proxy/error-documents/504;',
   ])
     assert(output.includes(directive));
   assert(!output.includes('$proxy_add_x_forwarded_for'));
+  assert(!output.includes('proxy_intercept_errors on;'));
+});
+test('backend error filtering applies only to proxied websites, never to management or static sites', () => {
+  const p = policy();
+  p.certificates.staging = false;
+  p.adminHostname = 'proxy.krychlic.com';
+  const site = route({ kind: 'static', hostname: 'files.krychlic.com', published: true,
+    staticSite: { directory: 'public', include: [], exclude: [] } });
+  const { config } = render(p, snapshot([site]), { ...options,
+    staticSites: { [site.id]: { directory: 'public', exposed: ['index.html'] } } });
+  assert(!config.includes('_by_lua_file /app/edge/error-pages.lua'));
+  assert.match(config, /location \/ \{\s*proxy_pass http:\/\/127\.0\.0\.1:3001;[^}]*proxy_intercept_errors on;/);
 });
 test('unknown TLS rejects; covered catchall is a regex so apex routes retain exact-match precedence', () => {
   const output = render(

@@ -3,8 +3,9 @@ import React, { useState, useEffect } from 'react';
 import { createRoot } from 'react-dom/client';
 import { startRegistration, startAuthentication } from '@simplewebauthn/browser';
 import { Waypoints, KeyRound, Fingerprint, CircleAlert, Smartphone } from 'lucide-react';
-import { api, setCSRF } from './api.js';
-import Workspace from './workspace.jsx';
+import { api, setCSRF, onUnauthorized } from './api.js';
+import Workspace, { loadState } from './workspace.jsx';
+import { clearResources, prefetch, useDelayed } from './resource.js';
 import { ToastProvider } from './toasts.jsx';
 import { MantineProvider, createTheme, PasswordInput, TextInput, Text, Alert } from '@mantine/core';
 import '@mantine/core/styles.css';
@@ -224,9 +225,26 @@ function DeviceSetup({ token, onAuth }) {
     </div>
   );
 }
+// Remembering that this browser was signed in lets the app shell paint immediately.
+const SIGNED_IN = 'proxy-signed-in';
+const remembered = () => {
+  try { return localStorage.getItem(SIGNED_IN) === '1'; } catch { return false; }
+};
+function rememberSignIn(value) {
+  try { value ? localStorage.setItem(SIGNED_IN, '1') : localStorage.removeItem(SIGNED_IN); } catch { /* Only a paint hint. */ }
+}
+function Loading() {
+  return useDelayed(true) ? (
+    <div className="loading" role="status">
+      <Waypoints />
+      Loading…
+    </div>
+  ) : null;
+}
 function App() {
   const [status, setStatus] = useState(null),
-    [error, setError] = useState('');
+    [error, setError] = useState(''),
+    [assumed] = useState(remembered);
   const deviceToken =
     window.location.pathname.replace(/\/+$/, '') === '/device'
       ? window.location.hash.slice(1)
@@ -237,20 +255,32 @@ function App() {
       setCSRF(s.csrf);
       setStatus(s);
       setError('');
+      rememberSignIn(s.authenticated);
+      if (!s.authenticated) clearResources();
     } catch (e) {
       setError(e.message);
     }
   };
+  const signedOut = () => {
+    setCSRF('');
+    rememberSignIn(false);
+    // Before the first status answer, let that answer decide which sign-in screen to show.
+    setStatus((old) => old && { ...old, authenticated: false });
+    clearResources();
+  };
   useEffect(() => {
+    onUnauthorized(signedOut);
+    if (assumed && deviceToken === null) prefetch('state', loadState);
     load();
   }, []);
-  const completeAuth = (result) => {
+  const completeAuth = () => {
+    rememberSignIn(true);
     setStatus({
       enrolled: true,
       authenticated: true,
     });
   };
-  if (error)
+  if (error && !status)
     return (
       <div className="auth-shell">
         <div className="auth-panel">
@@ -263,32 +293,11 @@ function App() {
         </div>
       </div>
     );
-  if (!status)
-    return (
-      <div className="loading">
-        <Waypoints />
-        Loading…
-      </div>
-    );
   if (deviceToken !== null)
-    return <DeviceSetup token={deviceToken} onAuth={completeAuth} />;
-  return (
-    <>
-      {status.authenticated ? (
-        <Workspace
-          onLogout={() => {
-            setCSRF('');
-            setStatus({
-              ...status,
-              authenticated: false,
-            });
-          }}
-        />
-      ) : (
-        <AuthScreen status={status} onAuth={completeAuth} />
-      )}
-    </>
-  );
+    return status ? <DeviceSetup token={deviceToken} onAuth={completeAuth} /> : <Loading />;
+  if (status?.authenticated || (!status && assumed))
+    return <Workspace ready={Boolean(status)} onLogout={signedOut} />;
+  return status ? <AuthScreen status={status} onAuth={completeAuth} /> : <Loading />;
 }
 const theme = createTheme({
   primaryColor: 'teal',
@@ -328,6 +337,8 @@ const theme = createTheme({
     },
   },
 });
+// The modal scroll lock injects a <style>; it reads its CSP nonce from this global.
+window.__webpack_nonce__ = document.querySelector('meta[name="style-nonce"]')?.content;
 createRoot(document.getElementById('root')).render(
   <MantineProvider
     theme={theme}

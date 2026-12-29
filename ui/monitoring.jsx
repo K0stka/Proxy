@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Alert, Checkbox, Group, Paper, Popover, Select, Skeleton, Table, TextInput, Tooltip, Stack } from '@mantine/core';
 import { Activity, ShieldAlert, ListFilter, CircleCheck, Download, ChevronDown, ChevronLeft, ChevronRight, ChevronsLeft } from 'lucide-react';
@@ -8,7 +8,8 @@ import { api } from './api.js';
 import LogCharts from './log-charts.jsx';
 import { logPeriod, logPeriods } from './log-period.js';
 import { formatDateTime } from './date-time.js';
-import { subscribeUpdates } from './events.js';
+import { recall, remember, useDelayed, useHeld, useRemembered, useResource } from './resource.js';
+import { LoadError, ProgressBar } from './status.jsx';
 
 const choiceColumns = ['event', 'action', 'suspicious', 'method', 'status', 'severity', 'role', 'engine'];
 
@@ -60,49 +61,46 @@ export function ColumnFilter({ column, filter, options = [], onChange }) {
 
 export function LogTableSkeleton({ fields }) {
   return Array.from({ length: 6 }, (_, i) => <Table.Tr key={i} aria-hidden="true">
-    {fields.map((field) => <Table.Td key={field}><Skeleton height={14} width={`${45 + (i * 17 + field.length * 11) % 45}%`} /></Table.Td>)}
+    {fields.map((field) => <Table.Td key={field}><Skeleton animate={false} height={14} width={`${45 + (i * 17 + field.length * 11) % 45}%`} /></Table.Td>)}
   </Table.Tr>);
 }
 
-export default function Monitoring({ state, onLogout, audit = false, view = null, toolbarTarget = null, serviceFilter = false }) {
-  const [data, setData] = useState(null), [error, setError] = useState(''), [busy, setBusy] = useState(false),
-    [period, setPeriod] = useState('today'), [services, setServices] = useState(null),
-    [customInterval, setCustomInterval] = useState(null), [chartSummary, setChartSummary] = useState(null),
-    [selectedKind, setKind] = useState(audit ? 'administration' : 'traffic'), [columns, setColumns] = useState({}), [options, setOptions] = useState({}), [fields, setFields] = useState([]),
-    [page, setPage] = useState(null), [previous, setPrevious] = useState([]), [selectedAlert, setSelectedAlert] = useState(null);
-  const extraNames = useRef(new Map());
-  const kind = view ?? selectedKind;
+const extraNames = new Map();
+const initialView = (audit) => ({ period: 'today', services: null, custom: null, kind: audit ? 'administration' : 'traffic', columns: {}, page: null, previous: [] });
+
+export default function Monitoring({ state, audit = false, view = null, toolbarTarget = null, serviceFilter = false }) {
+  const viewKey = `logs-view:${audit ? 'audit' : view ?? 'logs'}`;
+  const [filters, setFilters] = useRemembered(viewKey, () => initialView(audit));
+  const [selectedAlert, setSelectedAlert] = useState(null);
+  const { period, services, custom: customInterval, columns, page, previous } = filters;
+  const kind = view ?? filters.kind;
+  // Any change of what is being looked at starts again from the newest page.
+  const change = (patch) => setFilters((old) => ({ ...old, page: null, previous: [], ...(typeof patch === 'function' ? patch(old) : patch) }));
+  const setColumns = (next) => change((old) => ({ columns: typeof next === 'function' ? next(old.columns) : next }));
+  const setServices = (next) => change((old) => ({ services: typeof next === 'function' ? next(old.services) : next }));
   const selection = services === null ? null : services.join(',');
   const scope = JSON.stringify([period, selection, kind, columns, customInterval]);
-  useEffect(() => { setPage(null); setPrevious([]); setData(null); }, [scope]);
-  useEffect(() => {
-    let active = true, inFlight = false;
-    async function load() {
-      if (inFlight) return;
-      inFlight = true; setBusy(true);
-      const bounds = page?.bounds ?? customInterval ?? logPeriod(period);
-      const query = new URLSearchParams({ ...bounds, kind, columns: JSON.stringify(columns),
-        ...(selection === null ? {} : { services: selection }), ...(page?.cursor ? { cursor: page.cursor } : {}) });
-      try {
-        const next = await api(`/logs/view?${query}`);
-        if (active) {
-          for (const e of next.events) if (!['catch-all', 'management'].includes(e.service))
-            extraNames.current.set(e.service, `Previous route · ${e.service.slice(0, 8)}`);
-          setData(next); setOptions(next.summary?.options ?? {}); setFields(next.summary?.fields ?? []); setError('');
-          if (!customInterval && kind === 'traffic') setChartSummary(next.summary);
-        }
-      } catch (e) {
-        if (active) { setError(e.message); if (e.status === 401) onLogout(); }
-      } finally { inFlight = false; if (active) setBusy(false); }
-    }
-    load();
-    const unsubscribe = page ? null : subscribeUpdates(load, 'logs');
-    return () => { active = false; unsubscribe?.(); };
-  }, [scope, page]);
-  const names = new Map([...extraNames.current, ['catch-all', 'Wildcard / unmatched'], ['management', 'Management'],
+  const long = !customInterval && ['week', 'month'].includes(period);
+  const resource = useResource(`logs:${scope}:${page?.cursor ?? ''}`, async (signal) => {
+    const bounds = page?.bounds ?? customInterval ?? logPeriod(period);
+    const query = new URLSearchParams({ ...bounds, kind, columns: JSON.stringify(columns),
+      ...(selection === null ? {} : { services: selection }), ...(page?.cursor ? { cursor: page.cursor } : {}) });
+    const next = await api(`/logs/view?${query}`, { signal });
+    for (const e of next.events) if (!['catch-all', 'management'].includes(e.service))
+      extraNames.set(e.service, `Previous route · ${e.service.slice(0, 8)}`);
+    return { ...next, chartable: !customInterval && kind === 'traffic' };
+    // Older pages and fixed intervals do not move, so only the live view is refreshed.
+  }, { events: page ? [] : ['logs'], every: long ? 30000 : 4000, poll: page || customInterval ? 0 : long ? 60000 : 12000 });
+  const { data, previous: stale, error } = resource;
+  const skeleton = useDelayed(!data && !error);
+  // Rows follow every refresh; totals and charts move more slowly so the page stays calm.
+  const summary = useHeld(data?.summary, resource.dataKey, long ? 30000 : 10000);
+  if (data?.chartable && summary) remember(`${viewKey}:chart`, summary);
+  const chartSummary = customInterval ? recall(`${viewKey}:chart`) : summary;
+  const names = new Map([...extraNames, ['catch-all', 'Wildcard / unmatched'], ['management', 'Management'],
     ...state.routes.map((r) => [r.id, r.name])]);
   const selectedCount = services === null ? names.size : services.length;
-  const summary = data?.summary, totals = summary?.totals;
+  const totals = summary?.totals, options = data?.summary?.options ?? {}, fields = data?.summary?.fields ?? [];
   const presetLabel = logPeriods.find(([id]) => id === period)[1];
   const periodLabel = customInterval ? 'Custom interval' : presetLabel;
   const failures = totals ? totals.clientErrors + totals.serverErrors : 0;
@@ -122,11 +120,11 @@ export default function Monitoring({ state, onLogout, audit = false, view = null
     .filter(([field]) => !audit || ['time', 'event'].includes(field) || fields.includes(field) || columns[field]);
   const toolbar = <div className="logs-toolbar">
     {!audit && !view && <div className="filter-tabs" aria-label="Log view">{[['traffic', 'Logs'], ['alert', 'Alerts']].map(([value, label]) =>
-      <Button key={value} aria-pressed={kind === value} onClick={() => { setKind(value); setColumns({}); }}>{label}</Button>)}</div>}
+      <Button key={value} aria-pressed={kind === value} onClick={() => change({ kind: value, columns: {} })}>{label}</Button>)}</div>}
     <div className="logs-top-filters">
       <Select className="logs-period-select" aria-label="Log period" value={customInterval ? 'custom' : period} allowDeselect={false}
         data={[...logPeriods.map(([value, label]) => ({ value, label })), ...(customInterval ? [{ value: 'custom', label: 'Custom', disabled: true }] : [])]}
-        onChange={(value) => { if (value === 'custom') return; setCustomInterval(null); setPeriod(value ?? 'today'); setPage(null); setPrevious([]); }} />
+        onChange={(value) => { if (value !== 'custom') change({ custom: null, period: value ?? 'today' }); }} />
       {(!audit || serviceFilter) && <Popover position="bottom-end" shadow="md" width={300}>
         <Popover.Target><Button className="secondary logs-service-select"><ListFilter size={15} />{services === null ? 'All services' : `${selectedCount} service${selectedCount === 1 ? '' : 's'}`}<ChevronDown size={14} /></Button></Popover.Target>
         <Popover.Dropdown>
@@ -142,21 +140,22 @@ export default function Monitoring({ state, onLogout, audit = false, view = null
   </div>;
   return <section className="monitoring logs-dashboard">
     {toolbarTarget ? createPortal(toolbar, toolbarTarget) : toolbar}
-    {error && <Alert color="red" role="alert">{error}</Alert>}
-    {data && !data.edgeAvailable && <Alert color="yellow">Edge logs unavailable. Showing available records; complete download is unavailable.</Alert>}
-    {!audit && kind === 'traffic' && <div className="logs-metrics">{metrics.map(({ label, value, detail, icon: Icon }) => <Paper key={label} withBorder className="logs-metric">
+    <LoadError error={error} onRetry={resource.reload} busy={resource.fetching} />
+    <ProgressBar active={(stale || !data) && !error} label={`Loading ${periodLabel.toLowerCase()}…`} />
+    {data && !stale && !data.edgeAvailable && <Alert color="yellow">Edge logs unavailable. Showing available records; complete download is unavailable.</Alert>}
+    {!audit && kind === 'traffic' && <div className={`logs-metrics${stale ? ' is-stale' : ''}`}>{metrics.map(({ label, value, detail, icon: Icon }) => <Paper key={label} withBorder className="logs-metric">
       <div className="logs-metric-label">{label}<Icon size={17} /></div><strong>{value}</strong><span>{detail}</span>
     </Paper>)}</div>}
-    {!audit && kind === 'traffic' && <LogCharts summary={customInterval ? chartSummary : summary} outcomeSummary={summary} serviceNames={names}
-      periodLabel={presetLabel} outcomePeriodLabel={periodLabel} selection={customInterval} onSelectionChange={setCustomInterval}
-      onClearSelection={() => setCustomInterval(null)} />}
+    {!audit && kind === 'traffic' && <div className={`logs-charts${stale ? ' is-stale' : ''}`}><LogCharts summary={chartSummary} outcomeSummary={summary} serviceNames={names}
+      periodLabel={presetLabel} outcomePeriodLabel={periodLabel} selection={customInterval} onSelectionChange={(custom) => change({ custom })}
+      onClearSelection={() => change({ custom: null })} /></div>}
     <Paper withBorder className="logs-surface logs-events">
       <div className="logs-panel-heading"><h2>{audit ? 'Audit events' : kind === 'alert' ? 'Alerts' : 'Traffic logs'}</h2>
-        {hasFilters ? <Button className="secondary logs-clear-filters" color="red" onClick={() => { setColumns({}); setServices(null); }}>Clear filters</Button>
+        {hasFilters ? <Button className="secondary logs-clear-filters" color="red" onClick={() => change({ columns: {}, services: null })}>Clear filters</Button>
           : <Button className="secondary logs-download" component="a" href={data?.edgeAvailable ? `/api/logs/download?${download}` : undefined} download
             aria-disabled={!data?.edgeAvailable} disabled={!data?.edgeAvailable}><Download size={15} />Download all</Button>}
       </div>
-      <Table.ScrollContainer minWidth={kind === 'alert' && !audit ? 1400 : 1000}><Table className={`logs-table${audit ? ' logs-audit-table' : ''}`} verticalSpacing="sm">
+      <Table.ScrollContainer className={stale ? 'is-stale' : undefined} minWidth={kind === 'alert' && !audit ? 1400 : 1000}><Table className={`logs-table${audit ? ' logs-audit-table' : ''}`} verticalSpacing="sm">
         <Table.Thead><Table.Tr>{tableColumns.map((column) => <Table.Th key={column[0]}><ColumnFilter column={column} options={options[column[0]]} filter={columns[column[0]]} onChange={(filter) => setColumns((old) => {
           const next = { ...old }; if (filter) next[column[0]] = filter; else delete next[column[0]]; return next;
         })} /></Table.Th>)}</Table.Tr></Table.Thead>
@@ -172,14 +171,15 @@ export default function Monitoring({ state, onLogout, audit = false, view = null
               : field === 'status' ? <span className={`logs-status-code ${e.status >= 400 ? 'error' : ''}`}>{e.status ?? '—'}</span>
               : e[field] || '—'}
           </Table.Td>)}
-        </Table.Tr>)}{!data && <LogTableSkeleton fields={tableColumns.map(([field]) => field)} />}{data?.events.length === 0 && <Table.Tr><Table.Td colSpan={tableColumns.length}>No matching {audit ? 'audit events' : kind === 'alert' ? 'alerts' : 'traffic logs'}.</Table.Td></Table.Tr>}</Table.Tbody>
+        </Table.Tr>)}{skeleton && <LogTableSkeleton fields={tableColumns.map(([field]) => field)} />}{data?.events.length === 0 && <Table.Tr><Table.Td colSpan={tableColumns.length}>No matching {audit ? 'audit events' : kind === 'alert' ? 'alerts' : 'traffic logs'}.</Table.Td></Table.Tr>}</Table.Tbody>
       </Table></Table.ScrollContainer>
-      <Group justify="space-between"><span className="logs-caption">{data ? `${data.events.length} of ${totals.count.toLocaleString()} matching events` : 'Loading events…'}</span>
+      <Group justify="space-between"><span className="logs-caption">{data ? `${data.events.length} of ${data.summary.totals.count.toLocaleString()} matching events` : error ? '' : 'Loading events…'}</span>
         <Group gap="xs" className="logs-pagination" aria-label="Event pages">
-          <Tooltip label="Newest events"><Button className="secondary logs-page-button" aria-label="Newest events" disabled={busy || !page} onClick={() => { setPage(null); setPrevious([]); }}><ChevronsLeft size={18} /></Button></Tooltip>
-          <Tooltip label="Newer events"><Button className="secondary logs-page-button" aria-label="Newer events" disabled={busy || previous.length === 0} onClick={() => { setPage(previous.at(-1)); setPrevious((old) => old.slice(0, -1)); }}><ChevronLeft size={18} /></Button></Tooltip>
+          <Tooltip label="Newest events"><Button className="secondary logs-page-button" aria-label="Newest events" disabled={!page} onClick={() => change({})}><ChevronsLeft size={18} /></Button></Tooltip>
+          <Tooltip label="Newer events"><Button className="secondary logs-page-button" aria-label="Newer events" disabled={previous.length === 0} onClick={() => setFilters((old) => ({ ...old, page: old.previous.at(-1) ?? null, previous: old.previous.slice(0, -1) }))}><ChevronLeft size={18} /></Button></Tooltip>
           <span className="logs-page-number" aria-live="polite">{previous.length + 1}</span>
-          <Tooltip label="Older events"><Button className="secondary logs-page-button" aria-label="Older events" disabled={busy || !data?.next} onClick={() => { setPrevious((old) => [...old, page]); setPage({ cursor: data.next, bounds: data.period }); }}><ChevronRight size={18} /></Button></Tooltip>
+          {/* While a page loads, the known cursor is the old one: ignore the click rather than blink the button. */}
+          <Tooltip label="Older events"><Button className="secondary logs-page-button" aria-label="Older events" disabled={!data?.next} onClick={() => { if (!stale) setFilters((old) => ({ ...old, previous: [...old.previous, old.page], page: { cursor: data.next, bounds: data.period } })); }}><ChevronRight size={18} /></Button></Tooltip>
         </Group>
       </Group>
     </Paper>

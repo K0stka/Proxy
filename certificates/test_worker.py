@@ -72,6 +72,25 @@ class CertificateTests(unittest.TestCase):
                     worker.write_credentials('example.net',{**env,**change},directory)
                 self.assertNotIn('injected',str(caught.exception))
 
+    def test_manual_check_cooldown_ignores_scheduling_jitter(self):
+        with tempfile.TemporaryDirectory() as folder:
+            requests=Path(folder)
+            request=requests/'example.net.json'
+            policy={'domains':[{'name':'example.net'}]}
+            next_check,last_check={'example.net':0},{}
+            with patch.object(worker,'check_domain') as check, patch.object(worker.random,'randint',return_value=1800), patch.object(worker.time,'monotonic') as clock:
+                clock.return_value=1000
+                worker.run_due_checks(policy,next_check,last_check,requests)
+                request.write_text('{}')
+                clock.return_value=1299
+                worker.run_due_checks(policy,next_check,last_check,requests)
+                self.assertEqual(check.call_count,1)
+                self.assertTrue(request.exists())
+                clock.return_value=1300
+                worker.run_due_checks(policy,next_check,last_check,requests)
+                self.assertEqual(check.call_count,2)
+                self.assertFalse(request.exists())
+
     def test_mismatched_key_is_never_exported(self):
         with patch.object(Path, "read_bytes", return_value=b"certificate"), patch.object(worker.subprocess, "run") as run:
             run.side_effect = [type("R", (), {"stdout": b"one"})(), type("R", (), {"stdout": b"two"})()]

@@ -83,6 +83,19 @@ test(
         res.end('{"error":"application response"}');
         return;
       }
+      // Exactly what a default NGINX sends, with and without a body.
+      if (req.url === '/default-error') {
+        const body = '<html>\r\n<head><title>404 Not Found</title></head>\r\n<body>\r\n' +
+          '<center><h1>404 Not Found</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n';
+        res.writeHead(404, { 'content-type': 'text/html', 'content-length': body.length });
+        res.end(body);
+        return;
+      }
+      if (req.url === '/empty-error') {
+        res.writeHead(500, { 'content-length': 0 });
+        res.end();
+        return;
+      }
       if (req.url === '/slow') {
         return;
       }
@@ -466,9 +479,9 @@ test(
           assert.equal(result.status, 404);
           assert.match(result.body, /Page not found/);
         }
-        const gateway = await request('app.krychlic.com', '/api-error');
-        assert.equal(gateway.status, 502);
-        assert.match(gateway.body, /Bad Gateway/);
+        const gateway = await request('app.krychlic.com', '/default-error');
+        assert.equal(gateway.status, 404);
+        assert.match(gateway.body, /Page not found/);
         assert.match(gateway.body, /_proxy\/error-icon\.svg/);
         assert.equal((await request(site.hostname, '/logo.svg')).status, 200);
         await edgeRequest('/apply', { method: 'POST', body: snapshot, timeout: 20000 });
@@ -650,19 +663,27 @@ test(
       },
     );
     await t.test(
-      'application and gateway errors use the shared page',
+      'application errors pass through; only default and empty error pages are replaced',
       async () => {
-        const response = await request('app.krychlic.com', '/api-error');
-        assert.equal(response.status, 502);
-        assert(response.body.includes('Bad Gateway'));
-        const internal = await request('app.krychlic.com', '/internal-error');
-        assert.equal(internal.status, 500);
-        assert(internal.body.includes('We are sorry, but an internal server error has occurred.'));
-        assert(!internal.body.includes('Private backend error'));
-        const missing = await request('app.krychlic.com', '/not-found');
-        assert.equal(missing.status, 404);
-        assert(missing.body.includes('Page not found'));
-        assert(!missing.body.includes('missing resource'));
+        for (const [path, status, body] of [
+          ['/api-error', 502, '{"error":"application response"}'],
+          ['/internal-error', 500, 'Private backend error'],
+          ['/not-found', 404, '{"error":"missing resource"}'],
+        ]) {
+          const response = await request('app.krychlic.com', path);
+          assert.equal(response.status, status);
+          assert.equal(response.body, body);
+        }
+        for (const [path, status, text] of [
+          ['/default-error', 404, 'Page not found'],
+          ['/empty-error', 500, 'Internal server error'],
+        ]) {
+          const response = await request('app.krychlic.com', path);
+          assert.equal(response.status, status);
+          assert(response.body.includes(text));
+          assert(!response.body.includes('<center>'));
+          assert.match(response.headers['content-type'], /^text\/html/);
+        }
       },
     );
     await t.test(

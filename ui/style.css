@@ -739,14 +739,6 @@ a:hover {
   justify-content: center;
   gap: 12px;
 }
-.workspace-loading {
-  max-width: 1100px;
-  margin: 12vh auto;
-  padding: 24px;
-  display: grid;
-  gap: 20px;
-}
-.workspace-loading > div:last-child { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
 .dialog-actions {
   justify-content: flex-end;
 }
@@ -879,9 +871,6 @@ a:hover {
   font-weight: 600;
   font-size: 20px;
   letter-spacing: -0.4px;
-}
-.mantine-Modal-overlay {
-  backdrop-filter: blur(5px);
 }
 :where(button,
 a,
@@ -2051,3 +2040,24 @@ textarea):focus-visible {
   .security-save { gap: 8px; }
   .security-save > span { margin-right: auto; }
 }
+
+/* Loading, refreshing and errors look the same everywhere. */
+.list-skeleton { visibility: hidden; display: grid; overflow: hidden; border: 1px solid var(--line); border-radius: 16px; background: var(--surface); }
+.list-skeleton.visible { visibility: visible; }
+.list-skeleton > div { display: flex; align-items: center; gap: 18px; padding: 22px 24px; border-bottom: 1px solid var(--line); }
+.list-skeleton > div:last-child { border-bottom: 0; }
+.list-skeleton span { display: grid; flex: 1; gap: 10px; }
+.settings-section .list-skeleton { border: 0; }
+.load-error .mantine-Alert-message { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+.is-stale { opacity: 0.55; transition: opacity 120ms 150ms; }
+.is-pending .service-icon, .is-pending .route-info { opacity: 0.6; }
+.progress { display: none; }
+.progress.visible { display: grid; gap: 8px; font-size: 12px; color: var(--muted); }
+.progress i { position: relative; display: block; height: 3px; overflow: hidden; border-radius: 3px; background: var(--soft); }
+.progress i::after { content: ''; position: absolute; inset: 0 60% 0 0; border-radius: 3px; background: var(--accent); animation: progress 1.1s ease-in-out infinite; }
+@keyframes progress { from { transform: translateX(-100%); } to { transform: translateX(260%); } }
+.logs-charts, .security-overview { display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; }
+.security-health.placeholder { visibility: hidden; min-height: 94px; }
+.security-health.placeholder.visible { visibility: visible; }
+.confirm-subject { color: var(--ink); overflow-wrap: anywhere; }
+.site-preview { display: grid; gap: 20px; min-width: 0; }

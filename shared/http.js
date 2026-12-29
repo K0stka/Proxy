@@ -38,7 +38,6 @@ export function unixRequest(
         path,
         method,
         headers: body ? { 'content-type': 'application/json' } : {},
-        timeout,
       },
       (response) => {
         const chunks = [];
@@ -68,6 +67,8 @@ export function unixRequest(
         });
       },
     );
+    // The request option is not applied to a reused keep-alive socket.
+    request.setTimeout(timeout);
     request.on('timeout', () => request.destroy(new Error(`${service} timed out`)));
     request.on('error', () =>
       reject(

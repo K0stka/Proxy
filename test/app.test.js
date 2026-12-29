@@ -15,6 +15,7 @@ import {
   snapshotHash,
 } from '../shared/model.js';
 import http from 'node:http';
+import { gunzipSync, brotliDecompressSync } from 'node:zlib';
 import { generateKeyPairSync, randomBytes, createHash, sign } from 'node:crypto';
 import { isoCBOR } from '@simplewebauthn/server/helpers';
 import { fileFilter } from '../edge/sites.js';
@@ -37,7 +38,7 @@ test('security controls require authentication and CSRF, validate policies and r
   assert.equal(f.store.get('settings').security.mode, 'monitor');
 });
 
-async function fixture(t, { empty = false } = {}) {
+async function fixture(t, { empty = false, edgeSocket = 'unused', status = () => ({ available: true }), options = {} } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'proxy-app-')),
     store = new Store(':memory:'),
     p = empty
@@ -61,7 +62,8 @@ async function fixture(t, { empty = false } = {}) {
     stateDir: directory,
     distDir: directory,
     bootstrapToken: randomToken(),
-    edgeSocket: 'unused',
+    edgeSocket,
+    ...options,
     certStatusDir: directory,
     certRequestDir: join(directory, 'requests'),
     development: true,
@@ -72,7 +74,7 @@ async function fixture(t, { empty = false } = {}) {
       return path === '/repositories' ? [] : { changed: true };
     },
     edgeRequest: async (_socket, path, options) => {
-      if (path === '/status') return { available: true };
+      if (path === '/status') return status();
       if (path.startsWith('/alerts?')) return { events: [], latest: 0 };
       if (path.startsWith('/logs?') || path.startsWith('/log-summary?')) {
         if (fail) throw new Problem(503, 'Edge unavailable');
@@ -169,6 +171,8 @@ async function fixture(t, { empty = false } = {}) {
     filesCalls,
     auditRecords,
     edgeArchive,
+    url,
+    cookie,
     directory,
     setFail: (value) => (fail = value),
   };
@@ -1165,4 +1169,82 @@ test('folder definitions are explicit, permit no index or exposed files, and mov
       .status,
     200,
   );
+});
+
+test('the event stream survives a refused or restarted edge stream and reconnects', async (t) => {
+  const folder = await mkdtemp(join(tmpdir(), 'proxy-events-')), socket = join(folder, 'edge.sock');
+  let attempts = 0;
+  const edge = http.createServer((req, res) => {
+    if (++attempts < 3) { res.writeHead(403); res.end(); return; }
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    if (attempts === 3) res.end('event: logs\ndata: {}\n\n');
+    else res.write('event: alerts\ndata: {}\n\n');
+  });
+  await new Promise((resolve) => edge.listen(socket, resolve));
+  t.after(async () => { edge.closeAllConnections(); edge.close(); await rm(folder, { recursive: true, force: true }); });
+  const f = await fixture(t, { edgeSocket: socket, options: { eventTiming: { heartbeat: 5, retry: 20, maxRetry: 40 } } });
+  const received = await new Promise((resolve, reject) => {
+    const req = http.get(f.url + '/api/events', { headers: { host: 'localhost:5173', cookie: f.cookie } }, (res) => {
+      let text = '';
+      res.on('data', (chunk) => {
+        text += chunk;
+        if (text.includes('event: alerts')) { req.destroy(); resolve(text); }
+      });
+      res.on('end', () => reject(new Error('Browser stream ended')));
+    });
+    req.on('error', reject);
+  });
+  assert.equal(attempts, 4);
+  assert.match(received, /: keep-alive/);
+  assert.match(received, /event: logs/);
+  assert.match(received, /event: state/);
+});
+
+test('large JSON and built assets are compressed by Accept-Encoding, and missing assets are a plain 404', async (t) => {
+  const f = await fixture(t, { status: () => ({ available: true, detail: 'x'.repeat(2000) }) });
+  await mkdir(join(f.directory, 'assets'));
+  const source = 'export const value = 1;\n'.repeat(200);
+  await writeFile(join(f.directory, 'assets', 'app.js'), source);
+  for (const [accept, coding, decode] of [['gzip, br', 'br', brotliDecompressSync], ['gzip', 'gzip', gunzipSync], ['br;q=0, gzip', 'gzip', gunzipSync], ['identity', undefined, (bytes) => bytes]]) {
+    const response = await f.request('/assets/app.js', { extra: { 'accept-encoding': accept } });
+    assert.equal(response.headers.get('content-encoding'), coding);
+    assert.equal(response.headers.get('vary'), 'Accept-Encoding');
+    assert.equal(decode(await response.arrayBuffer()).toString(), source);
+  }
+  const state = await f.request('/api/state', { extra: { 'accept-encoding': 'gzip' } });
+  assert.equal(state.headers.get('content-encoding'), 'gzip');
+  assert(JSON.parse(gunzipSync(await state.arrayBuffer())).edge);
+  assert.equal((await f.request('/api/state')).headers.get('content-encoding'), undefined);
+  const missing = await f.request('/assets/old.js');
+  assert.equal(missing.status, 404);
+  assert.deepEqual(await missing.json(), { error: 'Not found' });
+});
+
+test('edge status is cached between state calls and dropped after an apply', async (t) => {
+  let calls = 0, hash = 'before';
+  const f = await fixture(t, { status: () => { calls++; return { available: true, hash }; } });
+  const read = async () => (await (await f.request('/api/state')).json()).edge.hash;
+  assert.equal(await read(), 'before');
+  hash = 'after';
+  assert.equal(await read(), 'before');
+  assert.equal(calls, 1);
+  assert.equal((await f.request('/api/reconcile', { method: 'POST' })).status, 200);
+  assert.equal(await read(), 'after');
+});
+
+test('retrying an out-of-sync configuration expects the live edge hashes', async (t) => {
+  const f = await fixture(t, { status: () => ({ available: true, hash: 'live-hash', policyHash: 'live-policy' }) });
+  assert.equal((await f.request('/api/reconcile', { method: 'POST' })).status, 200);
+  assert.equal(f.applies[0].expectedHash, 'live-hash');
+  assert.equal(f.applies[0].expectedPolicyHash, 'live-policy');
+});
+
+test('unexpected errors are logged without their messages or query strings', async (t) => {
+  const logged = [];
+  const f = await fixture(t, { options: { errorLog: (message) => logged.push(message) } });
+  f.store.snapshot = () => { throw new TypeError('secret-value'); };
+  assert.equal((await f.request('/api/state?token=secret-query')).status, 500);
+  assert.equal(logged.length, 1);
+  assert.match(logged[0], /^Request failed: GET \/api\/state TypeError\n\s+at /);
+  assert.doesNotMatch(logged[0], /secret/);
 });

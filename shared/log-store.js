@@ -3,8 +3,11 @@ import { mkdirSync, statSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { Problem } from './model.js';
 import { isIP } from 'node:net';
+import { Worker } from 'node:worker_threads';
+import { advanceRollup, dimensions, hourlyCells, presence, rollupReady, suspicious } from './log-rollup.js';
 
 export const LOG_DAYS = 30, LOG_BYTES = 128 * 1024 * 1024;
+const PENDING_EVENTS = 4096, HOUR = 3600000, HOURLY_PERIOD = 48 * HOUR;
 const filterColumns = {
   time: 'time', service: 'service', event: "json_extract(data,'$.event')",
   action: "json_extract(data,'$.action')",
@@ -12,8 +15,13 @@ const filterColumns = {
   method: "json_extract(data,'$.method')", status: "json_extract(data,'$.status')",
   severity: "json_extract(data,'$.severity')", generation: "json_extract(data,'$.generation')",
   role: "json_extract(data,'$.role')", details: "json_extract(data,'$.details')",
-  suspicious: "CASE WHEN kind='traffic' AND (json_extract(data,'$.suspicious')=1 OR json_extract(data,'$.event')='Exploit-path probe') THEN 'Suspicious' ELSE 'Normal' END",
+  suspicious: suspicious(''),
 };
+const rawColumns = { ...filterColumns,
+  uptimeKumaShown: "COALESCE(json_extract(data,'$.uptimeKuma'),0)=0", cs2RendererShown: "COALESCE(json_extract(data,'$.cs2Renderer'),0)=0" };
+// The filter columns that hourly counts can answer; they are stored under the same names.
+const rollupColumns = Object.fromEntries([...Object.keys(filterColumns), 'uptimeKumaShown', 'cs2RendererShown']
+  .filter((key) => Object.hasOwn(dimensions, key)).map((key) => [key, key]));
 export function columnFilters(value = '{}') {
   try {
     if (value.length > 8192) throw Error();
@@ -26,10 +34,10 @@ export function columnFilters(value = '{}') {
     return filters;
   } catch { throw new Problem(400, 'Invalid column filter'); }
 }
-function columnWhere(filters) {
+function columnWhere(filters, columns = filterColumns) {
   const clauses = [], values = [];
   for (const [key, { op, value }] of Object.entries(columnFilters(JSON.stringify(filters)))) {
-    const expression = `COALESCE(CAST(${filterColumns[key]} AS TEXT),'')`;
+    const expression = `COALESCE(CAST(${columns[key]} AS TEXT),'')`;
     if (op === 'in') {
       clauses.push(`${expression} IN (SELECT value FROM json_each(?))`);
       values.push(JSON.stringify(value));
@@ -68,8 +76,14 @@ export function logQuery(params) {
 }
 
 export class LogStore {
-  constructor(file, { now = Date.now, maxBytes = LOG_BYTES, onAppend = () => {} } = {}) {
+  constructor(file, { now = Date.now, maxBytes = LOG_BYTES, onAppend = () => {}, readOnly = false } = {}) {
     this.file = file; this.now = now; this.maxBytes = maxBytes; this.onAppend = onAppend; this.pending = []; this.error = null;
+    this.readOnly = readOnly; this.reads = new Map(); this.readId = 0;
+    if (readOnly) {
+      this.db = new DatabaseSync(file, { readOnly });
+      this.db.exec('PRAGMA busy_timeout=1000');
+      return;
+    }
     if (file !== ':memory:') mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(file);
     this.db.exec(`PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL;
@@ -87,18 +101,26 @@ export class LogStore {
       CREATE TRIGGER IF NOT EXISTS log_removed AFTER DELETE ON logs BEGIN
         UPDATE log_stats SET bytes=bytes-OLD.bytes, count=count-1 WHERE id=1; END;`);
     this.flush();
+    this.backfill();
     this.timer = setInterval(() => this.flush(), 1000);
     this.timer.unref();
+  }
+  backfill() {
+    let delay = 100;
+    // Reports read the events until counting completes, so a busy or full database only delays it.
+    try { if (advanceRollup(this.db)) return; } catch { delay = 5000; }
+    this.backfillTimer = setTimeout(() => this.backfill(), delay).unref();
   }
   append(event) {
     const data = JSON.stringify(event);
     if (Buffer.byteLength(data) > 32768) return;
     this.pending.push(event);
     this.onAppend(event);
-    if (this.pending.length >= 256) this.flush();
+    // After a failure, leave retries to the timer instead of blocking on every event.
+    if (this.pending.length >= 256 && !this.error) this.flush();
   }
   flush() {
-    if (!this.pending.length && this.lastCleanup !== undefined && this.now() - this.lastCleanup < 60000) return;
+    if (this.readOnly || !this.pending.length && this.lastCleanup !== undefined && this.now() - this.lastCleanup < 60000) return;
     const batch = this.pending.splice(0);
     try {
       this.db.exec('BEGIN IMMEDIATE');
@@ -119,8 +141,10 @@ export class LogStore {
       this.db.exec('COMMIT');
       if (batch.length || !this.error) this.error = null;
       this.lastCleanup = this.now();
-    } catch {
+    } catch (e) {
       try { this.db.exec('ROLLBACK'); } catch {}
+      // Constraint violations would fail again; anything else is retried.
+      if ((e.errcode & 0xff) !== 19) this.pending = batch.concat(this.pending).slice(-PENDING_EVENTS);
       this.error = 'Log persistence failed; recent events may be missing. Check disk space and permissions.';
     }
   }
@@ -151,45 +175,154 @@ export class LogStore {
   summary({ from = new Date((Math.floor(this.now() / 60000) - 59) * 60000).toISOString(),
     to = new Date(this.now() + 1).toISOString(), service = 'all', services = null, kind = 'all', source = '', columns = {}, hideUptimeKuma = false, hideCS2Renderer = false, hideManagement = false } = {}) {
     const selection = services === null ? service === 'all' ? null : JSON.stringify([service]) : JSON.stringify(services);
-    const filter = columnWhere(columns);
-    const key = JSON.stringify([from, to, selection, kind, source, columns, hideUptimeKuma, hideCS2Renderer, hideManagement]);
-    if (this.summaryCache?.key === key && this.now() - this.summaryCache.at < 10000) return this.summaryCache.value;
+    const span = Date.parse(to) - Date.parse(from), hourly = span >= HOURLY_PERIOD;
+    // A period ending now moves with every request, so it is cached by length.
+    const live = Math.abs(this.now() - Date.parse(to)) < 60000;
+    const key = JSON.stringify([live ? Math.round(span / 1000) : [from, to], selection, kind, source, columns, hideUptimeKuma, hideCS2Renderer, hideManagement]);
+    if (this.summaryCache?.key === key && this.now() - this.summaryCache.at < 5000) return this.summaryCache.value;
     this.flush();
-    const start = Date.parse(from), end = Date.parse(to), step = Math.max(60000, Math.ceil((end - start) / 60 / 60000) * 60000);
-    const where = `FROM logs WHERE time>=? AND time<? AND (? IS NULL OR service IN (SELECT value FROM json_each(?))) AND (?='all' OR kind=? OR (?='administration' AND kind IN ('audit','operation')))
-      AND (?='' OR json_extract(data,'$.source')=?)
-      AND (kind!='traffic' OR ((?=0 OR service!='management') AND (?=0 OR COALESCE(json_extract(data,'$.uptimeKuma'),0)=0) AND (?=0 OR COALESCE(json_extract(data,'$.cs2Renderer'),0)=0)))`;
-    const parameters = [from, to, selection, selection, kind, kind, kind, source, source, Number(hideManagement), Number(hideUptimeKuma), Number(hideCS2Renderer)];
-    const rows = this.db.prepare(`SELECT CAST((CAST(strftime('%s',time) AS INTEGER)*1000-?)/? AS INTEGER) AS bucket,
-      COUNT(*) AS count, COUNT(DISTINCT json_extract(data,'$.source')) AS sources,
-      SUM(kind='traffic') AS requests, SUM(kind='alert') AS alerts,
-      SUM(kind='traffic' AND CAST(json_extract(data,'$.status') AS INTEGER)<400) AS success,
-      SUM(kind='traffic' AND CAST(json_extract(data,'$.status') AS INTEGER) BETWEEN 400 AND 499) AS clientErrors,
-      SUM(kind='traffic' AND CAST(json_extract(data,'$.status') AS INTEGER)>=500) AS serverErrors
-      ${where}${filter.sql} GROUP BY bucket ORDER BY bucket`)
-      .all(start, step, ...parameters, ...filter.values);
-    const grouped = new Map(rows.map((r) => [r.bucket, r]));
-    const buckets = Array.from({ length: Math.ceil((end - start) / step) }, (_, i) => ({ minute: (start + i * step) / 60000, requests: 0,
-      count: 0, alerts: 0, success: 0, clientErrors: 0, serverErrors: 0, ...grouped.get(i) }));
-    const totals = buckets.reduce((sum, bucket) => {
-      for (const key of ['count', 'requests', 'alerts', 'success', 'clientErrors', 'serverErrors']) sum[key] += bucket[key] ?? 0;
-      return sum;
-    }, { count: 0, requests: 0, alerts: 0, success: 0, clientErrors: 0, serverErrors: 0 });
-    const serviceBreakdown = this.db.prepare(`SELECT service,
-      SUM(CAST(json_extract(data,'$.status') AS INTEGER)<400) AS success,
-      SUM(CAST(json_extract(data,'$.status') AS INTEGER) BETWEEN 400 AND 499) AS clientErrors,
-      SUM(CAST(json_extract(data,'$.status') AS INTEGER)>=500) AS serverErrors
-      ${where} AND kind='traffic'${filter.sql} GROUP BY service`).all(...parameters, ...filter.values);
-    const choiceFields = ['event', 'action', 'suspicious', 'method', 'status', 'severity', 'role'];
-    const optionalFields = ['generation', 'role', 'details', 'severity', 'source', 'method', 'url', 'status', 'action'];
-    const choices = this.db.prepare(`SELECT ${choiceFields.map((field) =>
-      `json_group_array(DISTINCT COALESCE(CAST(${filterColumns[field]} AS TEXT),'')) AS ${field}`).concat(optionalFields.map((field) =>
-      `MAX(COALESCE(CAST(${filterColumns[field]} AS TEXT),'')!='') AS has_${field}`)).join(',')} ${where}`).get(...parameters);
-    const options = Object.fromEntries(choiceFields.map((field) => [field, JSON.parse(choices[field]).sort()]));
-    const fields = optionalFields.filter((field) => choices[`has_${field}`]);
-    const value = { buckets, totals, serviceBreakdown, from, to, step, options, fields };
+    const unit = hourly ? HOUR : 60000, step = Math.max(unit, Math.ceil(span / 60 / unit) * unit);
+    // Long periods start on a whole hour so that hourly counts fit inside the chart buckets.
+    const end = Date.parse(to);
+    let start = hourly ? Math.floor(Date.parse(from) / HOUR) * HOUR : Date.parse(from);
+    // A rolling period covers parts of two extra hours; drop the oldest so the newest bucket is not nearly empty.
+    if (hourly && (Math.ceil(end / HOUR) * HOUR - start) % step === HOUR) start += HOUR;
+    const since = hourly ? new Date(start).toISOString() : from;
+    const value = this.snapshot(() => {
+      const rolled = hourly && !source && Object.keys(columns).every((name) => Object.hasOwn(rollupColumns, name)) && rollupReady(this.db);
+      const cells = rolled ? hourlyCells(since, to) : null;
+      const column = rolled ? rollupColumns : rawColumns, n = rolled ? 'n' : '1';
+      const status = `CAST(NULLIF(${column.status},'') AS INTEGER)`;
+      const filter = columnWhere(columns, column);
+      const where = `FROM ${rolled ? 'cells' : 'logs'} WHERE ${rolled ? '1' : 'time>=? AND time<?'} AND (? IS NULL OR service IN (SELECT value FROM json_each(?))) AND (?='all' OR kind=? OR (?='administration' AND kind IN ('audit','operation')))
+        ${source ? "AND json_extract(data,'$.source')=?" : ''}
+        AND (kind!='traffic' OR ((?=0 OR service!='management') AND (?=0 OR ${column.uptimeKumaShown}) AND (?=0 OR ${column.cs2RendererShown})))`;
+      const query = (sql) => this.db.prepare(`${cells?.sql ?? ''} ${sql}`);
+      const table = cells?.values ?? [];
+      const bounds = [...(rolled ? [] : [since, to]), selection, selection, kind, kind, kind, ...(source ? [source] : []),
+        Number(hideManagement), Number(hideUptimeKuma), Number(hideCS2Renderer)];
+      // Distinct sources are not kept per hour, so long periods answered from hourly counts omit them.
+      const rows = query(`SELECT CAST((CAST(strftime('%s',time) AS INTEGER)*1000-?)/? AS INTEGER) AS bucket,
+        SUM(${n}) AS count, ${rolled ? '' : "COUNT(DISTINCT json_extract(data,'$.source')) AS sources,"}
+        SUM(${n}*(kind='traffic')) AS requests, SUM(${n}*(kind='alert')) AS alerts,
+        SUM(${n}*(kind='traffic' AND ${status}<400)) AS success,
+        SUM(${n}*(kind='traffic' AND ${status} BETWEEN 400 AND 499)) AS clientErrors,
+        SUM(${n}*(kind='traffic' AND ${status}>=500)) AS serverErrors
+        ${where}${filter.sql} GROUP BY bucket ORDER BY bucket`)
+        .all(...table, start, step, ...bounds, ...filter.values);
+      const grouped = new Map(rows.map((r) => [r.bucket, r]));
+      const buckets = Array.from({ length: Math.ceil((end - start) / step) }, (_, i) => ({ minute: (start + i * step) / 60000, requests: 0,
+        count: 0, alerts: 0, success: 0, clientErrors: 0, serverErrors: 0, ...grouped.get(i) }));
+      const totals = buckets.reduce((sum, bucket) => {
+        for (const key of ['count', 'requests', 'alerts', 'success', 'clientErrors', 'serverErrors']) sum[key] += bucket[key] ?? 0;
+        return sum;
+      }, { count: 0, requests: 0, alerts: 0, success: 0, clientErrors: 0, serverErrors: 0 });
+      const serviceBreakdown = query(`SELECT service,
+        SUM(${n}*(${status}<400)) AS success,
+        SUM(${n}*(${status} BETWEEN 400 AND 499)) AS clientErrors,
+        SUM(${n}*(${status}>=500)) AS serverErrors
+        ${where} AND kind='traffic'${filter.sql} GROUP BY service`).all(...table, ...bounds, ...filter.values);
+      const choiceFields = ['event', 'action', 'suspicious', 'method', 'status', 'severity', 'role'];
+      const optionalFields = ['generation', 'role', 'details', 'severity', 'source', 'method', 'url', 'status', 'action'];
+      const has = (field) => rolled && presence[field] ? `present&${presence[field]}` : `COALESCE(CAST(${column[field]} AS TEXT),'')!=''`;
+      const choices = query(`SELECT ${choiceFields.map((field) =>
+        `json_group_array(DISTINCT COALESCE(CAST(${column[field]} AS TEXT),'')) AS ${field}`).concat(optionalFields.map((field) =>
+        `MAX(${has(field)}) AS has_${field}`)).join(',')} ${where}`).get(...table, ...bounds);
+      const options = Object.fromEntries(choiceFields.map((field) => [field, JSON.parse(choices[field]).sort()]));
+      const fields = optionalFields.filter((field) => choices[`has_${field}`]);
+      return { buckets, totals, serviceBreakdown, from: since, to, step, options, fields };
+    });
     this.summaryCache = { at: this.now(), key, value };
     return value;
+  }
+  securitySummary({ from = new Date(this.now() - 86400000).toISOString(), to = new Date(this.now()).toISOString() } = {}) {
+    this.flush();
+    return this.snapshot(() => {
+      const ready = rollupReady(this.db), start = Date.parse(from), span = Date.parse(to) - start;
+      const cells = ready && span >= HOURLY_PERIOD
+        ? hourlyCells(from, to, Array.from({ length: 35 }, (_, i) => Math.ceil(start + span * (i + 1) / 36))) : null;
+      const column = cells ? { n: 'n', inspected: 'inspected', action: 'securityAction', engine: 'securityEngine' }
+        : { n: '1', inspected: "json_extract(data,'$.securityInspected')", action: "json_extract(data,'$.securityAction')", engine: "json_extract(data,'$.securityEngine')" };
+      const where = `FROM ${cells ? 'cells' : 'logs'} WHERE kind='traffic' AND ${cells ? '1' : 'time>=? AND time<?'} AND ${column.inspected}=1`;
+      const table = cells?.values ?? [], bounds = cells ? [] : [from, to];
+      const query = (sql) => this.db.prepare(`${cells?.sql ?? ''} ${sql}`);
+      const rows = query(`SELECT ${column.action} AS action,
+        ${column.engine} AS engine, SUM(${column.n}) AS count ${where} GROUP BY 1,2`).all(...table, ...bounds);
+      const counts = { blocked: 0, detected: 0, inspected: 0, sources: { WAF: 0, Behavior: 0, Reputation: 0, Availability: 0 } };
+      for (const row of rows) {
+        counts.inspected += row.count;
+        if (row.engine !== 'Availability' && ['Blocked', 'Detected'].includes(row.action)) counts.detected += row.count;
+        if (row.action === 'Blocked') { counts.blocked += row.count; counts.sources[row.engine] = row.count + (counts.sources[row.engine] ?? 0); }
+      }
+      const buckets = Array.from({ length: 36 }, () => ({ blocked: 0, total: 0 }));
+      for (const row of query(`SELECT CAST((julianday(time)-julianday(?))/(julianday(?)-julianday(?))*36 AS INTEGER) AS bucket,
+        SUM(${column.n}) AS total, SUM(${column.n}*(${column.action}='Blocked')) AS blocked ${where}
+        GROUP BY bucket`).all(...table, from, to, from, ...bounds)) {
+        const bucket = buckets[Math.max(0, Math.min(35, row.bucket))];
+        bucket.total += row.total; bucket.blocked += row.blocked ?? 0;
+      }
+      const decisions = this.db.prepare(`SELECT data, MAX(time) AS time,
+        SUM(json_extract(data,'$.securityAction')='Blocked') AS requests FROM logs ${ready ? 'INDEXED BY log_security' : ''}
+        WHERE kind='traffic' AND time>=? AND time<? AND json_extract(data,'$.securityInspected')=1
+        AND json_extract(data,'$.securityAction') IN ('Blocked','Detected') GROUP BY json_extract(data,'$.source'), json_extract(data,'$.securityEngine'), json_extract(data,'$.securityReason') ORDER BY time DESC LIMIT 100`)
+        .all(from, to).map((row) => {
+          const d = JSON.parse(row.data); let host = d.service;
+          try { host = new URL(d.url).hostname; } catch {}
+          return { id: `${d.source}:${d.securityEngine}:${d.securityReason}`, ip: d.source, action: d.securityAction, engine: d.securityEngine,
+            method: d.method,
+            reason: d.securityReason || 'CrowdSec match', rule: d.securityReason || 'CrowdSec match',
+            host, path: d.url ?? '', requests: row.requests, time: row.time };
+        });
+      return { counts, buckets, decisions };
+    });
+  }
+  // Keeps the statements of one report consistent while other generations write.
+  snapshot(read) {
+    this.db.exec('BEGIN');
+    try { return read(); } finally { this.db.exec('COMMIT'); }
+  }
+  // Runs a query method on a worker thread; an in-memory database can only be read here.
+  async read(method, ...args) {
+    this.flush();
+    if (this.file === ':memory:') return this[method](...args);
+    const value = await new Promise((resolve, reject) => {
+      const worker = this.worker ?? this.startWorker(), id = ++this.readId;
+      clearTimeout(this.idleTimer);
+      worker.ref();
+      this.reads.set(id, { resolve, reject });
+      worker.postMessage({ id, method, args });
+    });
+    // Only this thread knows about write failures.
+    if (value.storage) value.storage = this.status();
+    return value;
+  }
+  startWorker() {
+    const worker = new Worker(new URL('./log-worker.js', import.meta.url), { workerData: { file: this.file } });
+    const fail = (error) => {
+      if (this.worker !== worker) return;
+      this.worker = null;
+      for (const { reject } of this.reads.values()) reject(error);
+      this.reads.clear();
+    };
+    worker.on('message', ({ id, value, error }) => {
+      const read = this.reads.get(id);
+      this.reads.delete(id);
+      if (error) read?.reject(new Error(error)); else read?.resolve(value);
+      if (this.reads.size) return;
+      worker.unref();
+      this.idleTimer = setTimeout(() => this.stopWorker(), 60000).unref();
+    });
+    worker.on('error', fail);
+    worker.on('exit', () => fail(new Error('Log query worker stopped')));
+    return this.worker = worker;
+  }
+  stopWorker() {
+    const worker = this.worker;
+    this.worker = null;
+    clearTimeout(this.idleTimer);
+    for (const { reject } of this.reads.values()) reject(new Error('Log query worker stopped'));
+    this.reads.clear();
+    worker?.terminate();
   }
   status() {
     const totals = this.db.prepare('SELECT bytes,count FROM log_stats WHERE id=1').get();
@@ -199,5 +332,5 @@ export class LogStore {
       try { diskBytes += statSync(this.file + suffix).size; } catch {}
     return { ...totals, diskBytes, oldest, maxBytes: this.maxBytes, days: LOG_DAYS, error: this.error };
   }
-  close() { clearInterval(this.timer); this.flush(); this.db.close(); }
+  close() { clearInterval(this.timer); clearTimeout(this.backfillTimer); this.stopWorker(); this.flush(); this.db.close(); }
 }

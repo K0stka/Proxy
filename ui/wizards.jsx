@@ -16,6 +16,8 @@ import {
   Server as ServerIcon,
 } from 'lucide-react';
 import { api } from './api.js';
+import { useDebounced, useResource } from './resource.js';
+import { LoadError } from './status.jsx';
 import { byName, compareNames } from './order.js';
 import { useNavigation, useWizardField } from './navigation.js';
 import {
@@ -44,7 +46,7 @@ export function Wizard({
   onValidate,
 }) {
   const heading = useRef(null);
-  const mobile = useMediaQuery('(max-width: 760px)');
+  const mobile = useMediaQuery('(max-width: 760px)', undefined, { getInitialValueInEffect: false });
   const [validating, setValidating] = useState(false),
     [validationError, setValidationError] = useState('');
   const disabled = busy || validating;
@@ -139,65 +141,26 @@ export function SitePicker({
   editRules = false,
   fixedDirectory = false,
 }) {
-  const [catalog, setCatalog] = useState({
-      folders: [],
-      error: null,
-    }),
-    [inspection, setInspection] = useState(null),
-    [error, setError] = useState(''),
-    [pending, setPending] = useState(false),
-    [showAll, setShowAll] = useState(false),
+  const [showAll, setShowAll] = useState(false),
     [search, setSearch] = useState('');
+  const sites = useResource('sites', loadSites, { events: ['state'], enabled: !fixedDirectory });
+  const catalog = sites.data ?? { folders: [] };
+  const catalogError = sites.error?.message ?? catalog.error;
   const callback = useRef(onStatus);
   callback.current = onStatus;
-  const key = JSON.stringify(value);
+  const key = JSON.stringify(value ?? null);
+  const checkedKey = useDebounced(key, 250);
+  const inspect = useResource(`inspect:${checkedKey}`,
+    (signal) => api('/sites/inspect', { method: 'POST', body: JSON.parse(checkedKey), signal }),
+    { enabled: Boolean(value?.directory) && checkedKey === key });
+  // The last preview stays on screen while changed rules are checked.
+  const inspection = value?.directory ? inspect.data : null;
+  const current = key === checkedKey && inspect.data !== undefined && !inspect.previous;
+  const error = key === checkedKey ? inspect.error?.message : null;
+  const pending = Boolean(value?.directory) && !current && !error;
   useEffect(() => {
-    if (fixedDirectory) return;
-    let current = true;
-    api('/sites')
-      .then((data) => {
-        if (current) setCatalog({ ...data, folders: data.folders.toSorted(byName) });
-      })
-      .catch((e) => {
-        if (current)
-          setCatalog({
-            folders: [],
-            error: e.message,
-          });
-      });
-    return () => {
-      current = false;
-    };
-  }, []);
-  useEffect(() => {
-    let current = true;
-    setError('');
-    setInspection(null);
-    setPending(Boolean(value?.directory));
-    callback.current?.(null);
-    if (!value?.directory) return;
-    const timer = setTimeout(() => {
-      api('/sites/inspect', {
-        method: 'POST',
-        body: value,
-      })
-        .then((data) => {
-          if (!current) return;
-          setInspection(data);
-          callback.current?.(data);
-        })
-        .catch((e) => {
-          if (current) setError(e.message);
-        })
-        .finally(() => {
-          if (current) setPending(false);
-        });
-    }, 250);
-    return () => {
-      current = false;
-      clearTimeout(timer);
-    };
-  }, [key]);
+    callback.current?.(current && !error && value?.directory ? inspect.data : null);
+  }, [current, error, inspect.data, key]);
   function toggle(file) {
     const hidden = value.exclude.includes(file.path);
     const exclude = hidden
@@ -231,12 +194,8 @@ export function SitePicker({
           ))}
         </SelectField>
       )}
-      {catalog.error && (
-        <p className="error-text" role="alert">
-          {catalog.error}
-        </p>
-      )}
-      {!fixedDirectory && !catalog.error && !catalog.folders.length && (
+      {!fixedDirectory && <LoadError error={catalogError} onRetry={sites.reload} busy={sites.fetching} />}
+      {!fixedDirectory && sites.data && !catalogError && !catalog.folders.length && (
         <p className="hint">No folders configured. Add one in Folders.</p>
       )}
       {editRules && (
@@ -275,13 +234,9 @@ export function SitePicker({
           Checking files…
         </p>
       )}
-      {error && (
-        <Alert className="notice error" role="alert" color="red" variant="light">
-          {error}
-        </Alert>
-      )}
+      <LoadError error={error} onRetry={inspect.reload} />
       {inspection && (
-        <>
+        <div className={`site-preview${pending ? ' is-stale' : ''}`}>
           <div className="file-summary">
             <strong>{inspection.count} exposed</strong>
             <span>{files.length - inspection.count} hidden</span>
@@ -328,11 +283,15 @@ export function SitePicker({
               )}
             </>
           ) : null}
-        </>
+        </div>
       )}
     </div>
   );
 }
+const loadSites = async (signal) => {
+  const next = await api('/sites', { signal });
+  return { ...next, folders: next.folders.toSorted(byName) };
+};
 function Summary({ route }) {
   return (
     <dl className="review-list">
@@ -366,7 +325,7 @@ function Summary({ route }) {
     </dl>
   );
 }
-export function RouteWizard({ initial, state, onClose, onSaved, publishOnly = false }) {
+export default function RouteWizard({ initial, state, onClose, onSaved, publishOnly = false }) {
   const { step, setStep } = useNavigation();
   const editing = Boolean(initial.id) && !publishOnly;
   const [route, setRoute] = useWizardField('route', {

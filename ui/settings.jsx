@@ -2,40 +2,35 @@ import { Button, NumberField, Disclosure } from './controls.jsx';
 import { TextInput, Switch, Stack, Group, Text, Anchor, Alert } from '@mantine/core';
 import React, { useState, useEffect } from 'react';
 import { Plus, KeyRound, Trash2, Pencil, Copy } from 'lucide-react';
-import Modal from './dialog.jsx';
+import Modal, { ConfirmDialog } from './dialog.jsx';
+import { mutate, useRemembered, useResource } from './resource.js';
+import { ListSkeleton, LoadError } from './status.jsx';
 import { api } from './api.js';
 import { useNavigation } from './navigation.js';
 import { compareNames } from './order.js';
 import DiscordAlerts from './discord.jsx';
 import { formatDateTime as when } from './date-time.js';
 import { defaultLogFilters } from '../shared/log-filters.js';
-import { subscribeUpdates } from './events.js';
 export default function Settings({ state, refresh, report, onLogout }) {
   const { settingsSection } = useNavigation();
-  const [preferences, setPreferences] = useState(state.settings);
+  // Only unsaved edits are held locally, so untouched fields follow the server.
+  const [edits, setEdits] = useRemembered('settings:edits', {});
+  const preferences = { ...state.settings, ...edits };
+  const setPreferences = (update) => setEdits((old) => {
+    const next = update({ ...state.settings, ...old });
+    return Object.fromEntries(Object.entries(next).filter(([key]) => next[key] !== state.settings[key]));
+  });
   const [renaming, setRenaming] = useState(null),
     [nameError, setNameError] = useState(''),
     [savingName, setSavingName] = useState(false);
-  const [keys, setKeys] = useState([]),
-    [busy, setBusy] = useState(false),
+  const [saving, setSaving] = useState({}),
+    [linking, setLinking] = useState(false),
+    [revoking, setRevoking] = useState(null),
+    [revokeBusy, setRevokeBusy] = useState(false),
     [deviceLink, setDeviceLink] = useState(null),
     [copied, setCopied] = useState(false);
-  async function load(silent = false) {
-    try {
-      setKeys(
-        await api('/auth/passkeys', {
-          method: 'POST',
-        }),
-      );
-    } catch (e) {
-      if (!silent) report(e.message, true);
-    }
-  }
-  useEffect(() => {
-    load();
-    const unsubscribe = subscribeUpdates(() => load(true), 'state');
-    return unsubscribe;
-  }, []);
+  const passkeys = useResource('passkeys', (signal) => api('/auth/passkeys', { method: 'POST', signal }), { events: ['state'] });
+  const keys = passkeys.data ?? [];
   useEffect(() => {
     if (settingsSection === 'general') return;
     const frame = requestAnimationFrame(() =>
@@ -44,7 +39,7 @@ export default function Settings({ state, refresh, report, onLogout }) {
     return () => cancelAnimationFrame(frame);
   }, [settingsSection]);
   async function addDevice() {
-    setBusy(true);
+    setLinking(true);
     try {
       setCopied(false);
       setDeviceLink(
@@ -55,7 +50,7 @@ export default function Settings({ state, refresh, report, onLogout }) {
     } catch (e) {
       report(e.message, true);
     } finally {
-      setBusy(false);
+      setLinking(false);
     }
   }
   async function copyLink() {
@@ -67,6 +62,7 @@ export default function Settings({ state, refresh, report, onLogout }) {
     }
   }
   async function removeKey(id) {
+    setRevokeBusy(true);
     try {
       await api('/auth/passkeys/remove', {
         method: 'POST',
@@ -77,6 +73,7 @@ export default function Settings({ state, refresh, report, onLogout }) {
       onLogout();
     } catch (e) {
       report(e.message, true);
+      setRevokeBusy(false);
     }
   }
   async function renameKey(e) {
@@ -85,7 +82,7 @@ export default function Settings({ state, refresh, report, onLogout }) {
     setNameError('');
     try {
       await api('/auth/passkeys/rename', { method: 'POST', body: renaming });
-      setKeys((keys) =>
+      mutate('passkeys', (keys) =>
         keys.map((key) => (key.id === renaming.id ? { ...key, name: renaming.name.trim() } : key)),
       );
       setRenaming(null);
@@ -97,25 +94,20 @@ export default function Settings({ state, refresh, report, onLogout }) {
   }
   async function savePreferences(e, section) {
     e.preventDefault();
-    setBusy(true);
+    setSaving((old) => ({ ...old, [section]: true }));
+    const field = section === 'general' ? 'adminHostname' : section === 'logs' ? 'logFilters' : 'certificates';
     try {
       await api('/preferences', {
         method: 'PUT',
-        body:
-          section === 'general'
-            ? {
-                adminHostname: preferences.adminHostname,
-              }
-            : section === 'logs' ? { logFilters: preferences.logFilters ?? defaultLogFilters } : {
-                certificates: preferences.certificates,
-              },
+        body: { [field]: field === 'logFilters' ? preferences.logFilters ?? defaultLogFilters : preferences[field] },
       });
       await refresh();
+      setEdits(({ [field]: _saved, ...rest }) => rest);
       report('Settings saved');
     } catch (e) {
       report(e.message, true);
     } finally {
-      setBusy(false);
+      setSaving((old) => ({ ...old, [section]: false }));
     }
   }
   function certificate(key, value) {
@@ -151,7 +143,7 @@ export default function Settings({ state, refresh, report, onLogout }) {
               </Anchor>
             </div>
             <Group justify="flex-end">
-              <Button className="primary" type="submit" loading={busy}>
+              <Button className="primary" type="submit" loading={saving.general}>
                 Save changes
               </Button>
             </Group>
@@ -174,7 +166,7 @@ export default function Settings({ state, refresh, report, onLogout }) {
             <Switch label="Hide requests to the management panel"
               checked={(preferences.logFilters ?? defaultLogFilters).hideManagement}
               onChange={(e) => { const checked = e.currentTarget.checked; setPreferences((p) => ({ ...p, logFilters: { ...(p.logFilters ?? defaultLogFilters), hideManagement: checked } })); }} />
-            <Group justify="flex-end"><Button className="primary" type="submit" loading={busy}>Save changes</Button></Group>
+            <Group justify="flex-end"><Button className="primary" type="submit" loading={saving.logs}>Save changes</Button></Group>
           </Stack>
         </form>
       </section>
@@ -211,7 +203,7 @@ export default function Settings({ state, refresh, report, onLogout }) {
               />
             </Disclosure>
             <Group justify="flex-end">
-              <Button className="primary" type="submit" loading={busy}>
+              <Button className="primary" type="submit" loading={saving.certificates}>
                 Save changes
               </Button>
             </Group>
@@ -224,7 +216,7 @@ export default function Settings({ state, refresh, report, onLogout }) {
       <section id="access" className="settings-section" aria-labelledby="access-heading">
         <Group justify="space-between" mb="lg">
           <h2 id="access-heading">Devices</h2>
-          <Button className="secondary" onClick={addDevice} loading={busy}>
+          <Button className="secondary" onClick={addDevice} loading={linking}>
             <Plus size={16} />
             Add device
           </Button>
@@ -233,6 +225,8 @@ export default function Settings({ state, refresh, report, onLogout }) {
           Each device registers its own passkey. Add one from a signed-in device with a one-time
           link, or rename and revoke existing devices here.
         </Text>
+        <LoadError error={passkeys.error} onRetry={passkeys.reload} busy={passkeys.fetching} />
+        {!passkeys.data && !passkeys.error && <ListSkeleton rows={2} label="Loading devices" />}
         {keys
           .map((key, index) => ({ ...key, displayName: key.name || `Device ${index + 1}` }))
           .sort((a, b) => compareNames(a.displayName, b.displayName))
@@ -261,7 +255,7 @@ export default function Settings({ state, refresh, report, onLogout }) {
                 <Button
                   className="icon-button"
                   disabled={keys.length < 2}
-                  onClick={() => removeKey(key.id)}
+                  onClick={() => setRevoking(key)}
                   aria-label={`Revoke ${key.displayName} and sign out all sessions`}
                 >
                   <Trash2 size={16} />
@@ -270,6 +264,11 @@ export default function Settings({ state, refresh, report, onLogout }) {
             </div>
           ))}
       </section>
+      {revoking && (
+        <ConfirmDialog title="Revoke device?" subject={revoking.displayName} action="Revoke"
+          note="This signs out all sessions, including this one." busy={revokeBusy}
+          onCancel={() => setRevoking(null)} onConfirm={() => removeKey(revoking.id)} />
+      )}
       {renaming && (
         <Modal
           title="Name device"

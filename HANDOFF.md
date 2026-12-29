@@ -13,6 +13,17 @@ fixed container templates and never accepts Docker options, paths or commands fr
 an application request. Candidates keep the existing read-only filesystem,
 capability limits, non-root application users, resource limits and private mounts.
 
+Changes and deployments run one at a time under the broker's lock. Status, network,
+log, log summary, monitoring, alert and security reads do not wait for it: they use
+the last committed generations, so a switch in progress (or one that rolls back) is
+never visible, and a generation is not removed while such a read is running.
+Live event streams (`/events`) have their own limit of 32, separate from the 8 slots
+for other requests. A switch disconnects streams to the previous edge; the browser
+reconnects to the new one. Edge errors reach the application with their status and
+message (messages naming filesystem paths are withheld). A failed publish states a
+known cause, such as a certificate that is not ready or a rejected NGINX
+configuration; other handoff failures stay generic and are in the deployment audit.
+
 Configuration changes start a checked edge generation instead of reloading UDP
 workers. Version updates start both a controller and an edge from tested images.
 TLS, management isolation and readiness checks precede the switch. New flows use

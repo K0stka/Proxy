@@ -149,6 +149,21 @@ def check_domain(domain, policy, status_dir=Path("/cert-status")):
     return status
 
 
+def run_due_checks(policy, next_check, last_check, requests):
+    for domain in policy['domains']:
+        name = domain["name"]
+        request = requests / (name + ".json")
+        now = time.monotonic()
+        # The manual cooldown counts from the last check, not the jittered schedule.
+        if request.exists() and (next_check[name] == 0 or now - last_check.get(name, float('-inf')) >= 300):
+            request.unlink(missing_ok=True)
+            next_check[name] = 0
+        if now >= next_check[name]:
+            check_domain(domain, policy)
+            last_check[name] = time.monotonic()
+            next_check[name] = last_check[name] + 12 * 3600 + random.randint(0, 1800)
+
+
 def main():
     os.umask(0o027)
     policy = None
@@ -163,6 +178,7 @@ def main():
     requests = Path("/cert-requests")
     requests.mkdir(parents=True, exist_ok=True)
     next_check = {}
+    last_check = {}
     # A single worker instance owns the Certbot state and serializes all checks.
     while running:
         try:
@@ -172,17 +188,8 @@ def main():
                 next_check={domain['name']:0 for domain in policy['domains']}
         except (OSError,ValueError,KeyError,TypeError,sqlite3.Error):
             pass
-        for domain in policy['domains'] if policy else []:
-            name = domain["name"]
-            request = requests / (name + ".json")
-            now = time.monotonic()
-            requested = request.exists()
-            if requested and now >= next_check[name] - 12 * 3600 + 300:
-                request.unlink(missing_ok=True)
-                next_check[name] = 0
-            if now >= next_check[name]:
-                check_domain(domain, policy)
-                next_check[name] = time.monotonic() + 12 * 3600 + random.randint(0, 1800)
+        if policy:
+            run_due_checks(policy, next_check, last_check, requests)
         time.sleep(5)
 
 

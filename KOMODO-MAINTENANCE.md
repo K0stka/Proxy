@@ -68,6 +68,23 @@ application containers receive no Docker socket, network-admin capability or
 Komodo write credentials. Host script changes require administrator installation;
 ordinary application updates do not silently replace privileged host programs.
 
+### Installing a new broker
+
+Updating the application does not replace `/usr/local/lib/proxy-handoff.py`. The
+application also works with the previous broker (without live updates through it).
+From an up-to-date checkout of main on the VPS:
+
+```sh
+sudo cp -p /usr/local/lib/proxy-handoff.py /root/proxy-handoff.py.previous
+sudo install -o root -g root -m 0755 scripts/proxy-handoff.py /usr/local/lib/proxy-handoff.py
+sudo systemctl restart proxy-handoff.service
+sudo systemctl status proxy-handoff.service --no-pager
+sudo curl -fsS --unix-socket "$(sudo python3 -I -c 'import json;print(json.load(open("/var/lib/proxy-handoff/templates.json"))["ipc"])')/edge.sock" http://localhost/status
+```
+
+Restarting the broker leaves traffic containers and IPVS routes running. To roll
+back, install the saved file the same way and restart the service.
+
 Detailed update output: /var/lib/proxylogs/host/updates/update-*.log (root-only, latest seven
 runs). Komodo receives live START/DONE/FAILED stages with timestamps and elapsed
 times (bounded to 24 KB), the exit code, the log path and at most the last 16 KB, so verbose Docker
