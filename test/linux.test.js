@@ -387,6 +387,14 @@ test(
       };
       await apply([site]);
       await check();
+      // Attribution follows the path NGINX routes by, even once an error page has replaced it.
+      assert.equal((await request(site.hostname, '/x/%2e%2e/something/attributed-404')).status, 404);
+      let attributed;
+      for (let i = 0; i < 50 && !attributed; i++) {
+        attributed = (await edgeRequest('/logs')).events.find((e) => e.url?.endsWith('/attributed-404'));
+        if (!attributed) await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.equal(attributed?.service, site.id);
       assert.equal((await request(site.hostname, '/')).status, 404);
       assert.equal((await request(site.hostname, '/somethingelse')).status, 404);
       await apply([site, routes[0]]);

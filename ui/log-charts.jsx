@@ -1,10 +1,13 @@
 // Traffic over time and the per-service breakdown.
 import React, { useId, useRef, useState } from 'react';
-import { ChevronDown, ChevronUp } from 'lucide-react';
+import { Select } from '@mantine/core';
+import { ArrowDown, ArrowUp, Filter } from 'lucide-react';
 import { logSelection, logSelectionIndices } from './log-period.js';
 import { formatDateTime, number, percent } from './format.js';
 import { Value } from './values.jsx';
-import { Filter } from 'lucide-react';
+import { Button } from './controls.jsx';
+import { useRemembered } from './resource.js';
+import { nextSort, serviceSorts, sortServices } from './service-sort.js';
 
 const WIDTH = 1000, LEFT = 44, RIGHT = 992, TOP = 10, MID = 122, ERRORS_TOP = 146, BOTTOM = 196, HEIGHT = 218;
 const compact = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 });
@@ -121,14 +124,12 @@ function Sparkline({ series = [], label }) {
   );
 }
 
-const columns = [
-  ['name', 'Service'], ['requests', 'Requests'], ['activity', 'Activity'], ['successRate', 'Success'],
-  ['success', 'Successful'], ['clientErrors', 'Client 4xx'], ['serverErrors', 'Server 5xx'],
-];
+// Activity is a picture of the requests column, so it is the one column without an order of its own.
+const columns = [...serviceSorts.slice(0, 2), ['activity', 'Activity'], ...serviceSorts.slice(2)];
 
 /** One row per service: volume, trend, health, and its share of each kind of response. */
 export function ServiceTable({ breakdown = [], names, onResponses }) {
-  const [sort, setSort] = useState('requests'), [all, setAll] = useState(false);
+  const [sort, setSort] = useRemembered('logs:service-sort', { key: 'requests', dir: 'desc' }), [all, setAll] = useState(false);
   const rows = breakdown.map((item) => {
     const requests = item.success + item.clientErrors + item.serverErrors;
     return { ...item, requests, name: names.get(item.service) ?? `Previous route · ${item.service.slice(0, 8)}`, successRate: requests ? item.success / requests : 0 };
@@ -136,8 +137,9 @@ export function ServiceTable({ breakdown = [], names, onResponses }) {
   const total = (key) => rows.reduce((sum, row) => sum + row[key], 0);
   const totals = { requests: total('requests'), success: total('success'), clientErrors: total('clientErrors'), serverErrors: total('serverErrors') };
   const top = Math.max(1, ...rows.map((r) => r.requests));
-  rows.sort((a, b) => sort === 'name' ? a.name.localeCompare(b.name) : sort === 'successRate' ? a.successRate - b.successRate : b[sort] - a[sort]);
-  const shown = all ? rows : rows.slice(0, 10);
+  const sorted = sortServices(rows, sort);
+  const shown = all ? sorted : sorted.slice(0, 10);
+  const ascending = sort.dir === 'asc', Direction = ascending ? ArrowUp : ArrowDown;
   const share = (row, key, tone) => {
     const what = key === 'success' ? 'successful' : key === 'clientErrors' ? 'client error' : 'server error';
     const body = <><b>{number(row[key])}</b><small>{percent(row[key], totals[key])}</small></>;
@@ -149,12 +151,24 @@ export function ServiceTable({ breakdown = [], names, onResponses }) {
     );
   };
   if (!rows.length) return <p className="event-empty">No responses in this period.</p>;
-  return (
+  return (<>
+    {/* Phones have no column header, so the same choice is a select and a direction button. */}
+    <div className="services-sort">
+      <Select aria-label="Sort services by" value={sort.key} allowDeselect={false} onChange={(key) => setSort(nextSort({}, key))}
+        data={serviceSorts.map(([value, label]) => ({ value, label }))} />
+      <Button className="secondary" aria-label={`${ascending ? 'Ascending' : 'Descending'} order. Reverse it`} onClick={() => setSort(nextSort(sort, sort.key))}>
+        <Direction size={16} />{ascending ? 'Ascending' : 'Descending'}
+      </Button>
+    </div>
     <div className="services" role="table" aria-label="Responses by service">
       <div className="services-head" role="row">
         {columns.map(([key, label]) => (
-          <span key={key} role="columnheader" aria-sort={sort === key ? (key === 'name' || key === 'successRate' ? 'ascending' : 'descending') : undefined}>
-            {key === 'activity' ? label : <button type="button" onClick={() => setSort(key)}>{label}{sort === key && (key === 'name' || key === 'successRate' ? <ChevronUp size={12} /> : <ChevronDown size={12} />)}</button>}
+          <span key={key} role="columnheader" aria-sort={sort.key === key ? (ascending ? 'ascending' : 'descending') : undefined}>
+            {key === 'activity' ? label : (
+              <button type="button" onClick={() => setSort(nextSort(sort, key))}>
+                {label}{sort.key === key ? <Direction size={12} /> : <ArrowDown className="sort-hint" size={12} />}
+              </button>
+            )}
           </span>
         ))}
       </div>
@@ -171,5 +185,5 @@ export function ServiceTable({ breakdown = [], names, onResponses }) {
       ))}
       {rows.length > 10 && <button type="button" className="services-more" onClick={() => setAll(!all)}>{all ? 'Show fewer' : `Show all ${rows.length} services`}</button>}
     </div>
-  );
+  </>);
 }

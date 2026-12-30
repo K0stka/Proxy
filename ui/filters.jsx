@@ -1,4 +1,4 @@
-// One filter language for every table: search, a field-by-field value picker, quick filters and chips.
+// One filter language for every table: search, a field-by-field value picker, quick filters and chips, all in one row.
 import React, { useRef, useState } from 'react';
 import { Drawer, Popover, Select, TextInput, UnstyledButton } from '@mantine/core';
 import { useMediaQuery } from '@mantine/hooks';
@@ -6,7 +6,7 @@ import { Ban, Check, ChevronDown, ChevronLeft, ChevronRight, ListFilter, Search,
 import { Button } from './controls.jsx';
 import {
   alsoShow, clearField, excluded, filterEntries, flipEntry, hiddenText, hide, hideContaining, included,
-  removeEntry, showContaining, unhide, unhideContaining, unshow,
+  isQuick, removeEntry, showContaining, toggleQuick, unhide, unhideContaining, unshow,
 } from './filter-model.js';
 
 const usesPhone = () => useMediaQuery('(max-width: 760px)', false, { getInitialValueInEffect: false });
@@ -120,12 +120,22 @@ function FieldList({ fields, filters, current, onPick, phone }) {
   );
 }
 
-/** fields: [{ field, label, icon, values, text?, format? }] */
-export function FilterMenu({ fields, filters, onChange }) {
+/** One-tap filters, at the top of the panel. */
+function QuickFilters({ quick, filters, onChange }) {
+  if (!quick.length) return null;
+  return (
+    <div className="quick-filters" role="group" aria-label="Quick filters">
+      {quick.map(([label, field, values]) => <button key={label} type="button" aria-pressed={isQuick(filters, field, values)}
+        disabled={!values.length} onClick={() => onChange(toggleQuick(filters, field, values))}>{label}</button>)}
+    </div>
+  );
+}
+
+/** fields: [{ field, label, icon, values, text?, format? }]; quick: [[label, field, values]] */
+function FilterMenu({ fields, filters, onChange, quick = [], count }) {
   const [opened, setOpened] = useState(false), [field, setField] = useState(null);
   const phone = usesPhone();
   const current = fields.find((f) => f.field === field) ?? (phone ? null : fields[0]);
-  const count = filterEntries(filters).length;
   const target = (
     <Button className="secondary filter-button" aria-label="Add filter" aria-expanded={opened} onClick={() => { if (phone) setField(null); setOpened(!opened); }}>
       <ListFilter size={15} /><span className="button-text">Filter</span>{count > 0 && <b>{count}</b>}
@@ -140,7 +150,10 @@ export function FilterMenu({ fields, filters, onChange }) {
           title={current ? (
             <UnstyledButton className="filter-back" onClick={() => setField(null)}><ChevronLeft size={17} />{current.label}</UnstyledButton>
           ) : 'Filter'} classNames={{ content: 'filter-sheet' }}>
-          {current ? values : <FieldList fields={fields} filters={filters} onPick={setField} phone />}
+          {current ? values : <>
+            <QuickFilters quick={quick} filters={filters} onChange={onChange} />
+            <FieldList fields={fields} filters={filters} onPick={setField} phone />
+          </>}
         </Drawer>
       </>
     );
@@ -148,6 +161,7 @@ export function FilterMenu({ fields, filters, onChange }) {
     <Popover opened={opened} onChange={setOpened} position="bottom-end" shadow="md" width={540} trapFocus returnFocus>
       <Popover.Target>{target}</Popover.Target>
       <Popover.Dropdown className="filter-panel">
+        <QuickFilters quick={quick} filters={filters} onChange={onChange} />
         <FieldList fields={fields} filters={filters} current={current?.field} onPick={setField} />
         {values}
       </Popover.Dropdown>
@@ -155,7 +169,7 @@ export function FilterMenu({ fields, filters, onChange }) {
   );
 }
 
-export function Chip({ children, onRemove, label, editor, icon: Icon, hidden = false, onFlip }) {
+function Chip({ children, onRemove, label, editor, icon: Icon, hidden = false, onFlip }) {
   const [opened, setOpened] = useState(false);
   const body = (
     <button type="button" className="chip-body" title={typeof label === 'string' ? label : undefined} onClick={() => setOpened(!opened)} disabled={!editor}>
@@ -181,10 +195,21 @@ export function Chip({ children, onRemove, label, editor, icon: Icon, hidden = f
   );
 }
 
-/** `skip` leaves out the fields a pressed quick filter already stands for. */
-export function FilterChips({ fields, filters, onChange, skip = [] }) {
-  return filterEntries(filters).filter((entry) => !(entry.mode === 'show' && skip.includes(entry.field))).map((entry) => {
-    const field = fields.find((f) => f.field === entry.field) ?? { field: entry.field, label: entry.field, icon: ListFilter };
+/** A pressed quick filter is one chip under its own name; everything else gets a chip per value. */
+function filterChips({ fields, filters, onChange, quick }) {
+  const fieldOf = (name) => fields.find((f) => f.field === name) ?? { field: name, label: name, icon: ListFilter };
+  const pressed = quick.filter(([, field, values]) => isQuick(filters, field, values))
+    .filter(([, field], i, all) => all.findIndex((other) => other[1] === field) === i);
+  const named = pressed.map(([label, field, values]) => (
+    <Chip key={`quick:${field}`} label={label} icon={fieldOf(field).icon}
+      onRemove={() => onChange(toggleQuick(filters, field, values))}
+      editor={() => <ValueList field={fieldOf(field)} filters={filters} onChange={onChange} />}>
+      <b>{label}</b>
+    </Chip>
+  ));
+  const rest = filterEntries(filters).filter((entry) => !(entry.mode === 'show' && pressed.some(([, field]) => field === entry.field)));
+  return [...named, ...rest.map((entry) => {
+    const field = fieldOf(entry.field);
     const { mode, value, values, text } = entry, hidden = mode === 'hide';
     const what = text !== undefined ? `contains ${text}` : values
       ? (values.length ? `${values.length} values` : 'nothing selected') : nameOf(field, value);
@@ -197,46 +222,49 @@ export function FilterChips({ fields, filters, onChange, skip = [] }) {
         <em>{field.label}</em>{' '}<b>{what}</b>
       </Chip>
     );
-  });
+  })];
 }
 
-export function SearchBox({ placeholder, onSearch }) {
-  const [value, setValue] = useState('');
+function SearchBox({ placeholder, onSearch }) {
+  const [value, setValue] = useState(''), phone = usesPhone();
   return (
     <form className="search-box" role="search" onSubmit={(e) => {
       e.preventDefault();
       if (value.trim()) onSearch(value.trim());
       setValue('');
     }}>
-      <TextInput aria-label={placeholder} placeholder={placeholder} leftSection={<Search size={15} />} enterKeyHint="search"
+      <TextInput aria-label={placeholder} placeholder={phone ? 'Search' : placeholder} enterKeyHint="search"
         value={value} onChange={(e) => setValue(e.currentTarget.value)} />
     </form>
   );
 }
 
-/** The service field on its own button, since it is the filter used most. */
-export function ServicePicker({ field, filters, onChange }) {
-  const shown = included(filters, 'service'), hidden = excluded(filters, 'service').length;
-  const all = !filters.service && !hidden;
+/**
+ * The one toolbar above a table. Active filters are chips inside the search field, so filtering does
+ * not move the page; narrow screens get one scrolling line of chips under the bar instead.
+ * `extra`: chips for what is not a column, as [{ label, text, onRemove }].
+ */
+export function FilterBar({ className = '', lead, trailing, fields, filters, onChange, quick, extra = [], placeholder, onSearch, onClear }) {
+  const chips = [
+    ...extra.map(({ label, text, onRemove }) => <Chip key={label} label={label} onRemove={onRemove}>{text}</Chip>),
+    ...filterChips({ fields, filters, onChange, quick }),
+  ];
   return (
-    <Popover position="bottom-start" shadow="md" width={320} trapFocus returnFocus>
-      <Popover.Target>
-        <ServiceButton>
-          {all ? 'All services' : !filters.service ? `${hidden} hidden` : shown.length === 1 ? nameOf(field, shown[0]) : `${shown.length} services`}
-        </ServiceButton>
-      </Popover.Target>
-      <Popover.Dropdown><ValueList field={field} filters={filters} onChange={onChange} /></Popover.Dropdown>
-    </Popover>
+    <div className={`filter-bar ${className}`}>
+      {lead}
+      <div className="search-field">
+        <Search className="search-icon" size={15} aria-hidden="true" />
+        {chips.length > 0 && <div className="filter-chips" role="group" aria-label="Active filters">
+          {chips}
+          <button type="button" className="clear-filters" onClick={onClear}>Clear all</button>
+        </div>}
+        <SearchBox placeholder={placeholder} onSearch={onSearch} />
+      </div>
+      <FilterMenu fields={fields} filters={filters} onChange={onChange} quick={quick} count={chips.length} />
+      {trailing}
+    </div>
   );
 }
-// Popover.Target hands the click handler and ref to its child.
-const ServiceButton = React.forwardRef(function ServiceButton({ children, ...props }, ref) {
-  return (
-    <Button ref={ref} {...props} className="secondary service-picker">
-      <span>{children}</span><ChevronDown size={14} />
-    </Button>
-  );
-});
 
 const shortPeriods = { hour: '1 h', day: '24 h', week: '7 d', month: '30 d', today: 'Today' };
 /** A one-tap segmented control on desktop; a select where there is no room. */

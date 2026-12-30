@@ -15,7 +15,7 @@ import { api } from './api.js';
 import { mutate, useDelayed, useHeld, useRemembered, useResource } from './resource.js';
 import { ListSkeleton, LoadError, ProgressBar } from './status.jsx';
 import { ago, duration, formatDateTime, groupSources, number, percent, threatName } from './format.js';
-import { Chip, FilterChips, FilterMenu, PeriodPicker, SearchBox } from './filters.jsx';
+import { FilterBar, PeriodPicker } from './filters.jsx';
 import DetailDrawer, { Fields } from './drawer.jsx';
 import AllowDialog from './allow-dialog.jsx';
 import { allowAddress, releaseBan } from './addresses.js';
@@ -142,13 +142,7 @@ function Sources({ decisions, names, filters, setFilters, query, setQuery, onOpe
         format: field === 'service' ? (id) => names.get(id) ?? 'Previous route' : undefined,
         values: field === 'threat' ? [] : [...counts].sort((a, b) => b[1] - a[1]).map(([value, count]) => ({ value, count })) };
     });
-  const quick = [['Banned', 'action', 'IP ban active'], ['Blocked', 'action', 'Request blocked'], ['Detection only', 'action', 'Detection only']];
-  const same = (field, value) => filters[field]?.op === 'in' && filters[field].value.join() === value;
-  const toggle = (field, value) => setFilters((old) => {
-    const next = { ...old };
-    if (same(field, value)) delete next[field]; else next[field] = { op: 'in', value: [value] };
-    return next;
-  });
+  const quick = [['Banned', 'action', ['IP ban active']], ['Blocked', 'action', ['Request blocked']], ['Detection only', 'action', ['Detection only']]];
   const text = query.toLowerCase();
   const visible = filterDecisions(rows, filters).filter((d) => !text ||
     `${d.ip} ${d.reason} ${d.name} ${d.host} ${d.path}`.toLowerCase().includes(text));
@@ -161,21 +155,10 @@ function Sources({ decisions, names, filters, setFilters, query, setQuery, onOpe
     <Paper withBorder className="panel">
       <div className="panel-head"><h2>Who was stopped</h2>
         <span className="muted">{number(sources.length)} {sources.length === 1 ? 'address' : 'addresses'} · {number(visible.length)} of {number(decisions.length)} latest decisions</span></div>
-      <div className="filter-bar inline">
-        <div className="filter-row">
-          <SearchBox placeholder="Search IP, threat or service" onSearch={setQuery} />
-          <FilterMenu fields={fields} filters={filters} onChange={setFilters} />
-        </div>
-        <div className="filter-chips">
-          <div className="quick-filters" role="group" aria-label="Quick filters">
-            {quick.map(([label, field, value]) => <button key={label} type="button" aria-pressed={same(field, value)}
-              onClick={() => toggle(field, value)}>{label}</button>)}
-          </div>
-          {query && <Chip label="Search" onRemove={() => setQuery('')}>Matches {query}</Chip>}
-          <FilterChips fields={fields} filters={filters} onChange={setFilters} skip={quick.filter(([, f, v]) => same(f, v)).map(([, f]) => f)} />
-          {(query || Object.keys(filters).length > 0) && <button type="button" className="clear-filters" onClick={() => { setFilters({}); setQuery(''); }}>Clear all</button>}
-        </div>
-      </div>
+      <FilterBar className="inline" fields={fields} filters={filters} onChange={setFilters} quick={quick}
+        placeholder="Search IP, threat or service" onSearch={setQuery}
+        extra={query ? [{ label: 'Search', text: `Matches ${query}`, onRemove: () => setQuery('') }] : []}
+        onClear={() => { setFilters({}); setQuery(''); }} />
       <div className="sources">
         <div className="sources-head" aria-hidden="true"><span>Source</span><span>What</span><span>Where</span><span>Blocked</span><span>State</span><span /></div>
         {sources.map((source) => {
@@ -246,25 +229,23 @@ export default function Security({ state }) {
   const source = dialog?.kind === 'source' ? groupSources(decisions).find((s) => s.ip === dialog.ip) : null;
   const stoppedTotal = engines.reduce((sum, [key]) => sum + (counts?.sources[key] ?? 0), 0);
   const healthy = data?.available;
+  const updateFailed = /rule update/i.test(data?.error ?? '');
+  const checkUpdates = <Button className="secondary small" disabled={busy || data?.updating} onClick={() => perform(async () => { await api('/security/update', { method: 'POST' }); await load(); report('Rule update requested'); })}><RefreshCw size={14} />Check for updates</Button>;
   return <section className="monitoring logs-dashboard security-page" aria-label="Security" aria-busy={loading}>
     <ProgressBar active={(stale || loading) && !error} label={`Loading ${periodLabel.toLowerCase()}…`} />
     <LoadError error={error} onRetry={load} busy={resource.fetching} />
-    {data?.error && <Alert color="yellow">{data.error}</Alert>}
+    {data?.error && !updateFailed && <Alert color="yellow">{data.error}</Alert>}
     {loading && !error && <Paper withBorder className={`security-health placeholder${skeleton ? ' visible' : ''}`} aria-hidden="true" />}
-    {!loading && <Paper withBorder className={`security-health ${!healthy ? 'bad' : saved.mode === 'block' ? 'ok' : 'warn'}`}>
+    {!loading && <Paper withBorder className={`security-health ${!healthy ? 'bad' : saved.mode === 'block' && !updateFailed ? 'ok' : 'warn'}`}>
       <span className="security-health-icon">{healthy && saved.mode === 'block' ? <ShieldCheck size={20} /> : <ShieldOff size={20} />}</span>
       <div className="security-health-copy">
         <h2>{!healthy ? 'Protection unavailable' : saved.mode === 'block' ? 'Protection is active' : saved.mode === 'monitor' ? 'Monitoring only' : 'Protection is off'}</h2>
         <p>{!healthy ? `Requests follow your configured ${saved.failure === 'allow' ? 'allow' : 'deny'} fallback while CrowdSec recovers.` : saved.mode === 'block' ? 'Malicious HTTP requests are blocked before reaching your services.' : saved.mode === 'monitor' ? 'Threats are recorded. Requests are allowed through.' : 'HTTP inspection and automatic blocking are paused.'}</p>
       </div>
-      <div className="security-rules">
-        <span>{data.error ? 'Rules need attention' : data.updated ? `Rules updated ${ago(data.updated)}` : 'Rules installed'}</span>
-        <small title={data.updated ? formatDateTime(data.updated) : undefined}>{saved.updates ? 'Automatic updates daily' : 'Automatic updates paused'}</small>
-      </div>
-      <div className="security-health-actions">
-        <Button className="secondary small" disabled={busy || data.updating} onClick={() => perform(async () => { await api('/security/update', { method: 'POST' }); await load(); report('Rule update requested'); })}><RefreshCw size={14} />Check for updates</Button>
-        <a href="https://docs.crowdsec.net/docs/appsec/intro/" target="_blank" rel="noreferrer">CrowdSec guide <ArrowUpRight size={14} /></a>
-      </div>
+      {updateFailed && <div className="security-rules-failed" role="alert">
+        <span><b>Rule updates are failing</b><small>The existing rules stay in use{data.updated && ` · last success ${ago(data.updated)}`}</small></span>
+        {checkUpdates}
+      </div>}
     </Paper>}
     <div className="security-toolbar">
       <div className="filter-tabs" aria-label="Security views">{[['overview', 'Overview'], ['alerts', 'Alerts'], ['protection', 'Protection'], ['exceptions', 'Allowed addresses'], ['audit', 'Audit logs']].map(([value, label]) => <Button key={value} aria-pressed={tab === value} onClick={() => setTab(value)}>{label}</Button>)}</div>
@@ -335,6 +316,14 @@ export default function Security({ state }) {
         <Select label="If the security engine is unavailable" description="Choose between service availability and strict enforcement." value={policy.failure} onChange={(value) => change('failure', value)} allowDeselect={false} data={[{ value: 'allow', label: 'Allow requests and raise an alert' }, { value: 'deny', label: 'Deny requests until the engine recovers' }]} />
       </Stack></Paper><Paper withBorder className="panel"><Stack gap="xl"><div><h2>Detection & updates</h2><p>Use maintained CrowdSec rules and reputation data.</p></div>
         {[['waf', 'Web application firewall', 'Inspect paths, query strings, headers, and supported request bodies for exploits.'], ['behavior', 'Behavioral detection', 'Detect scanning, repeated failures, and abusive request patterns.'], ['reputation', 'Community IP reputation', 'Apply CrowdSec decisions for known malicious IP addresses.'], ['updates', 'Automatic rule updates', 'Check daily, apply new rules, and alert if an update fails.']].map(([key, label, description]) => <Switch key={key} label={label} description={description} checked={policy[key]} onChange={(e) => change(key, e.currentTarget.checked)} />)}
+        <div className="security-rules">
+          <span className="security-rules-status">
+            <b>{updateFailed ? 'Rule updates are failing' : data.updating ? 'Checking for updates…' : data.updated ? `Rules updated ${ago(data.updated)}` : 'Rules installed'}</b>
+            <small title={data.updated ? formatDateTime(data.updated) : undefined}>{saved.updates ? 'Automatic updates daily' : 'Automatic updates paused'}</small>
+          </span>
+          {checkUpdates}
+          <a href="https://docs.crowdsec.net/docs/appsec/intro/" target="_blank" rel="noreferrer">CrowdSec guide <ArrowUpRight size={14} /></a>
+        </div>
         <div><h3>WAF compatibility exceptions</h3><p>Allow these application methods for their specific endpoints. Other WAF checks still apply.</p>
           {[['socketIo', 'Socket.IO plain text requests', 'Skip CRS rule 920420 for plain text POSTs to /socket.io/.'], ['cs2AdminConfigPut', 'CS2 panel config update', 'Skip only CRS method rule 911100 for PUT to cs2.krychlic.com/api/skins/admin/config. Other WAF rules still inspect the request.'], ['immichMethods', 'Immich API methods', 'Skip only CRS method rule 911100 for PUT, PATCH, and DELETE on immich.krychlic.com. Other WAF rules still inspect the request.']].map(([key, label, description]) => <Switch key={key} mt="md" label={label} description={description} checked={policy.appsecExceptions?.[key] ?? true} onChange={(e) => change('appsecExceptions', { ...policy.appsecExceptions, [key]: e.currentTarget.checked })} />)}
         </div>

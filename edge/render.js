@@ -291,7 +291,7 @@ access_log syslog:server=127.0.0.1:7423,tag=nginx combined if=$crowdsec_behavior
 map $request_method $proxy_auth_key { default ""; POST $binary_remote_addr; }
 limit_req_zone $proxy_auth_key zone=proxy_auth:1m rate=20r/m;
 map $http_upgrade $connection_upgrade { default upgrade; '' close; }
-${http.join('\n')}
+${http.map((block) => (monitorPort ? block.replace(/^server \{/, 'server { set $proxy_service $monitor_service;') : block)).join('\n')}
 }
 stream {
 ${monitorPort ? `map_hash_bucket_size 128;
@@ -318,7 +318,8 @@ function httpMonitoring(routes, adminHostnames, port, securityEnabled) {
   const matches = routes.filter((r) => ['http', 'static', 'redirect'].includes(r.kind))
     .toSorted((a, b) => b.path.length - a.path.length)
     .map((r) => `${quote(`~^${escape(r.hostname)}:${escape(r.path)}${r.path === '/' ? '' : '(?:[/?]|$)'}`)} ${r.id};`);
-  return `map "$host:$request_uri" $monitor_service {
+  // Keyed on the normalized path NGINX routes by, so `/off/../admin` cannot pick another route's mode.
+  return `map "$host:$uri" $monitor_service {
 default catch-all;
 ${adminHostnames.map((hostname) => `${quote(`~^${escape(hostname)}:`)} management;`).join('\n')}
 ${matches.join('\n')}

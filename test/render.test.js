@@ -93,6 +93,12 @@ test('shared error documents have an explicit HTML content type despite extensio
     assert.ok(output.includes(`location = "/_proxy/error-documents/${code}" { internal; types {} default_type text/html; charset utf-8;`));
   }
 });
+test('services, and with them security modes, are chosen by the normalized path', () => {
+  const output = render(policy(), snapshot([route({ published: true })]), { ...options, monitorPort: 7422, securityEnabled: true }).config;
+  assert(output.includes('map "$host:$uri" $monitor_service {'));
+  assert(output.includes('server { set $proxy_service $monitor_service;'));
+  assert(!render(policy(), snapshot([]), options).config.includes('$proxy_service'));
+});
 test('embedded error pages have status-specific copy and a local favicon', () => {
   for (const [code, title] of [[404, 'Page not found'], [500, 'Internal server error'], [502, 'Bad Gateway'], [504, 'Request timed out']]) {
     const page = errorPage(code);

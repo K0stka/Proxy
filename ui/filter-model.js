@@ -46,6 +46,12 @@ export const unhideContaining = (filters, field, text) =>
   withHidden(filters, field, excluded(filters, field), hiddenText(filters, field).filter((v) => v !== text));
 export const clearField = (filters, field) => drop(drop(filters, field), `!${field}`);
 
+/** A quick filter is a ready-made list of values for one field. */
+export const isQuick = (filters, field, values) =>
+  filters[field]?.op === 'in' && values.length > 0 && filters[field].value.join() === values.join();
+export const toggleQuick = (filters, field, values) =>
+  (isQuick(filters, field, values) ? drop(filters, field) : { ...filters, [field]: { op: 'in', value: values } });
+
 /** One entry per thing that can be removed or flipped. Long value lists collapse into one. */
 export function filterEntries(filters, limit = 4) {
   return unique(Object.keys(filters).map((key) => key.replace(/^!/, ''))).flatMap((field) => {

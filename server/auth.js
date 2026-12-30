@@ -1,3 +1,4 @@
+import { clientSource } from './client-source.js';
 import { randomBytes, createHash, timingSafeEqual } from 'node:crypto';
 import {
   generateRegistrationOptions,
@@ -120,10 +121,16 @@ export class Auth {
     const now = Date.now();
     const id = randomToken();
     this.store.transaction(() => {
-      const pending = this.store.get('authChallenges', []).filter((p) => p.expires >= now);
-      if (pending.filter((p) => p.origin === this.origin).length >= 100)
-        throw new Problem(429, 'Too many pending sign-ins');
-      pending.push({ ...value, key: hash(id), origin: this.origin,
+      let pending = this.store.get('authChallenges', []).filter((p) => p.expires >= now);
+      // Sign-in is anonymous, so the oldest requests make room instead of one client blocking everyone.
+      const source = clientSource(req);
+      const evict = (matches, limit) => {
+        const excess = pending.filter(matches).slice(0, -(limit - 1));
+        pending = pending.filter((p) => !excess.includes(p));
+      };
+      evict((p) => p.origin === this.origin && p.source === source, 10);
+      evict((p) => p.origin === this.origin, 100);
+      pending.push({ ...value, source, key: hash(id), origin: this.origin,
         epoch: this.store.get('authEpoch', 0), expires: now + 300000 });
       this.store.set('authChallenges', pending);
     });

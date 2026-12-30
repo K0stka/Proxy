@@ -235,7 +235,7 @@ export class DiscordAlerts {
       state.cursor = row.id;
       if (event.type === 'alert' && notices[event.event]) {
         state.outbox.push(this.message(notices[event.event], [`At ${when(event.time)}.`,
-          'Do: if this was not you, remove unknown passkeys and create new recovery codes in Settings.'], 'settings'));
+          'Do: if this was not you, change PROXY_BOOTSTRAP_TOKEN in the stack environment, redeploy, then remove unknown passkeys in Settings.'], 'settings'));
       } else if (event.event === 'deployment.update_failed') state.updateFailed = event.time;
       else if (event.event === 'deployment.update_succeeded') state.updateFailed = null;
       else if (event.event === 'Deployment rolled back') state.outbox.push(this.message('A deployment was rolled back',

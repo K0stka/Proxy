@@ -5,7 +5,7 @@ import {
   Layers, Link, Monitor, Server, ShieldAlert, Slash, Tag, TriangleAlert, User,
 } from 'lucide-react';
 import { ValueMenu } from './values.jsx';
-import { hide, showOnly } from './filter-model.js';
+import { hide, isQuick, showOnly, toggleQuick } from './filter-model.js';
 import { Button } from './controls.jsx';
 import Help from './help.jsx';
 import { useToast } from './toasts.jsx';
@@ -15,7 +15,7 @@ import { logPeriod, logPeriods } from './log-period.js';
 import { ago, formatDateTime, isSuspicious, number, percent, splitUrl, statusTone } from './format.js';
 import { recall, remember, useDelayed, useHeld, useRemembered, useResource } from './resource.js';
 import { LoadError, ProgressBar } from './status.jsx';
-import { Chip, FilterChips, FilterMenu, PeriodPicker, SearchBox, ServicePicker } from './filters.jsx';
+import { FilterBar, PeriodPicker } from './filters.jsx';
 import EventList from './event-list.jsx';
 import DetailDrawer, { Fields } from './drawer.jsx';
 import AllowDialog from './allow-dialog.jsx';
@@ -182,22 +182,17 @@ export default function Monitoring({ state, audit = false, view = null, serviceF
     return fixed ? fixed.map((value) => [value, undefined]) : [...seen].sort((a, b) => b[1] - a[1]);
   };
   const serviceField = { ...describe('service', [...names.keys()].map((id) => [id, undefined])), format: (id) => names.get(id) ?? 'Previous route' };
-  const fields = [...kindFields[type]
+  // Services lead, since they are filtered most: the panel opens on the first field.
+  const fields = [...(withServices ? [serviceField] : []), ...kindFields[type]
     .filter((field) => !['generation', 'role', 'details'].includes(field) || present.includes(field) || columns[field])
-    .map((field) => describe(field, suggestions(field))),
-    ...(withServices ? [serviceField] : [])];
+    .map((field) => describe(field, suggestions(field)))];
   const quick = type === 'traffic' ? [
     ['Errors', 'status', statuses((s) => s >= 400)], ['4xx', 'status', statuses((s) => s >= 400 && s < 500)],
     ['5xx', 'status', statuses((s) => s >= 500)], ['Suspicious', 'suspicious', ['Suspicious']],
   ] : type === 'alert' ? [['IP bans', 'action', ['IP ban issued']], ['Blocked', 'action', ['Request blocked']]]
     : [['Warnings', 'severity', ['warning']], ['Failed', 'status', statuses((s) => s >= 400)]];
-  const same = (field, values) => columns[field]?.op === 'in' && values.length > 0 && columns[field].value.join() === values.join();
-  const toggle = (field, values) => {
-    const next = { ...active };
-    if (same(field, values)) delete next[field]; else next[field] = { op: 'in', value: values };
-    setActive(next);
-  };
-  const quickActive = quick.filter(([, field, values]) => same(field, values)).map(([, field]) => field);
+  const same = (field, values) => isQuick(active, field, values);
+  const toggle = (field, values) => setActive(toggleQuick(active, field, values));
 
   const filterValue = (field, value, mode = 'only') => setActive((mode === 'only' ? showOnly : hide)(active, field, value));
   const showResponses = (service, key) => {
@@ -209,8 +204,6 @@ export default function Monitoring({ state, audit = false, view = null, serviceF
     else if (/^(\d{1,3}\.){3}\d{1,3}$/.test(text) || /^[0-9a-f]*:[0-9a-f:]+$/i.test(text)) filterValue('source', text);
     else setActive({ ...active, [type === 'audit' && !text.includes('/') ? 'event' : 'url']: { op: 'contains', value: text } });
   };
-  const hasFilters = services !== null || Object.keys(columns).length > 0 || Boolean(customInterval);
-
   const failures = totals ? totals.clientErrors + totals.serverErrors : 0;
   const stats = [
     ['Completed', totals ? number(totals.requests) : '—', 'requests and sessions', null],
@@ -222,27 +215,15 @@ export default function Monitoring({ state, audit = false, view = null, serviceF
   return <ValueMenu fields={fields} filters={active} onChange={setActive}>
   <section className="monitoring logs-dashboard" aria-label={audit ? 'Audit logs' : kind === 'alert' ? 'Alerts' : 'Traffic logs'}>
     <ProgressBar active={(stale || !data) && !error} label={`Loading ${periodLabel.toLowerCase()}…`} />
-    <div className="filter-bar">
-      <div className="filter-row">
-        <PeriodPicker label="Log period" periods={logPeriods} value={period} custom={Boolean(customInterval)} onChange={(value) => change({ custom: null, period: value })} />
-        {withServices && <ServicePicker field={serviceField} filters={active} onChange={setActive} />}
-        <SearchBox placeholder={type === 'audit' ? 'Search event, URL or IP' : 'Search URL, IP or status'} onSearch={search} />
-        <FilterMenu fields={fields} filters={active} onChange={setActive} />
-        <Tooltip label="Download all matching events">
-          <Button className="secondary logs-download" component="a" aria-label="Download all" href={data?.edgeAvailable ? `/api/logs/download?${download}` : undefined} download
-            aria-disabled={!data?.edgeAvailable} disabled={!data?.edgeAvailable}><Download size={15} /><span>Download</span></Button>
-        </Tooltip>
-      </div>
-      <div className="filter-chips">
-        <div className="quick-filters" role="group" aria-label="Quick filters">
-          {quick.map(([label, field, values]) => <button key={label} type="button" aria-pressed={same(field, values)}
-            disabled={!values.length && !same(field, values)} onClick={() => toggle(field, values)}>{label}</button>)}
-        </div>
-        {customInterval && <Chip label="Time interval" onRemove={() => change({ custom: null })}>{formatDateTime(customInterval.from)} – {formatDateTime(customInterval.to)}</Chip>}
-        <FilterChips fields={fields} filters={active} onChange={setActive} skip={quickActive} />
-        {hasFilters && <button type="button" className="clear-filters" onClick={() => change({ columns: {}, services: null, custom: null })}>Clear all</button>}
-      </div>
-    </div>
+    <FilterBar fields={fields} filters={active} onChange={setActive} quick={quick}
+      lead={<PeriodPicker label="Log period" periods={logPeriods} value={period} custom={Boolean(customInterval)} onChange={(value) => change({ custom: null, period: value })} />}
+      placeholder={type === 'audit' ? 'Search event, URL or IP' : 'Search URL, IP or status'} onSearch={search}
+      extra={customInterval ? [{ label: 'Time interval', text: `${formatDateTime(customInterval.from)} – ${formatDateTime(customInterval.to)}`, onRemove: () => change({ custom: null }) }] : []}
+      onClear={() => change({ columns: {}, services: null, custom: null })}
+      trailing={<Tooltip label="Download all matching events">
+        <Button className="secondary logs-download" component="a" aria-label="Download all" href={data?.edgeAvailable ? `/api/logs/download?${download}` : undefined} download
+          aria-disabled={!data?.edgeAvailable} disabled={!data?.edgeAvailable}><Download size={15} /><span>Download</span></Button>
+      </Tooltip>} />
     <LoadError error={error} onRetry={resource.reload} busy={resource.fetching} />
     {data && !stale && !data.edgeAvailable && <Alert color="yellow">Edge logs unavailable. Showing available records; complete download is unavailable.</Alert>}
     {data && !stale && data.partial && <Alert color="yellow">The edge is still updating, so totals and charts include hidden values for now.</Alert>}

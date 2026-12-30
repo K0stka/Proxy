@@ -6,6 +6,7 @@ import { readFile, mkdir, writeFile, rename, statfs } from 'node:fs/promises';
 import { join, resolve, extname, sep } from 'node:path';
 import { randomUUID, randomBytes } from 'node:crypto';
 import { Auth } from './auth.js';
+import { clientSource } from './client-source.js';
 import { auditEvent } from './audit.js';
 import { Monitor } from '../shared/monitor.js';
 import { LogStore, logQuery } from '../shared/log-store.js';
@@ -333,11 +334,15 @@ export function createApp({
       }
       const url = new URL(req.url, origin),
         path = url.pathname;
+      // NGINX picks its rate limit and WAF rules from its own reading of the path, so
+      // accept only API paths that both of them read the same way.
+      if (path.startsWith('/api/') && path !== req.url.split('?')[0])
+        throw new Problem(400, 'Unsupported API path');
       const event = auditEvent(path, req.method);
       if (event) res.once('finish', () => {
         try {
           const record = { type: 'audit', time: new Date().toISOString(), event,
-            method: req.method, origin, status: res.statusCode, source: req.socket.remoteAddress,
+            method: req.method, origin, status: res.statusCode, source: clientSource(req),
             url: `${origin}${req.url}` };
           monitoring.audit(record);
           publishUpdate('logs');

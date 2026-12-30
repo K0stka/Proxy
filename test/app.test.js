@@ -207,6 +207,22 @@ test('audit records capture operation outcomes without credentials or request bo
     assert.deepEqual(Object.keys(record).sort(), ['event', 'method', 'origin', 'source', 'status', 'time', 'type', 'url']);
 });
 
+test('API paths that NGINX would read differently are refused', async (t) => {
+  const f = await fixture(t);
+  for (const path of ['/api\\auth\\recover', '/a%2Fb/../api/auth/recover']) {
+    const status = await new Promise((resolve, reject) => {
+      const req = http.request({ host: '127.0.0.1', port: new URL(f.url).port, path, method: 'POST', headers: { host: 'localhost:5173' } }, (res) => {
+        res.resume();
+        resolve(res.statusCode);
+      });
+      req.on('error', reject);
+      req.end();
+    });
+    assert.equal(status, 400, path);
+  }
+  assert.deepEqual(f.auditRecords, []);
+});
+
 test('monitoring is private, exposes sanitized audit outcomes and preserves audit access during edge outages', async (t) => {
   const f = await fixture(t);
   assert.equal((await f.request('/api/monitoring', { authenticated: false })).status, 401);
