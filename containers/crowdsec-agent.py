@@ -29,7 +29,6 @@ except FileNotFoundError:
 exceptions = state.get('appsecExceptions', {})
 state['appsecExceptions'] = {
     'socketIo': exceptions.get('socketIo', True),
-    'cs2AdminConfigPut': exceptions.get('cs2AdminConfigPut', True),
     'immichMethods': exceptions.get('immichMethods', True),
 }
 key_file = ROOT / 'proxy-bouncer.key'
@@ -59,10 +58,6 @@ def appsec_config():
         rules.append('''   - filter: 'req.Method == "POST" && req.URL.Path == "/socket.io/" && req.Header.Get("Content-Type") matches "(?i)^text/plain(;|$)"'
      apply:
       - RemoveInBandRuleByID(920420)''')
-    if state['appsecExceptions'].get('cs2AdminConfigPut', True):
-        rules.append('''   - filter: 'req.Host == "cs2.krychlic.com" && req.Method == "PUT" && req.URL.Path == "/api/skins/admin/config"'
-     apply:
-      - RemoveInBandRuleByID(911100)''')
     if state['appsecExceptions'].get('immichMethods', True):
         rules.append('''   - filter: 'req.Host == "immich.krychlic.com" && req.Method matches "^(PUT|PATCH|DELETE)$"'
      apply:
@@ -212,7 +207,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             elif self.path == '/policy':
                 exceptions = body.get('appsecExceptions')
                 if (body.get('duration') not in ('1h', '4h', '24h') or not isinstance(body.get('updates'), bool)
-                    or not isinstance(exceptions, dict) or set(exceptions) != {'socketIo', 'cs2AdminConfigPut', 'immichMethods'}
+                    or not isinstance(exceptions, dict) or not {'socketIo', 'immichMethods'} <= set(exceptions) <= {'socketIo', 'immichMethods', 'cs2AdminConfigPut'}
                     or not all(isinstance(value, bool) for value in exceptions.values())):
                     return self.respond({'error': 'Invalid policy'}, 400)
                 if not lock.acquire(blocking=False):

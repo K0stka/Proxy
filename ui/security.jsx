@@ -257,7 +257,7 @@ export default function Security({ state }) {
         <div className="stats">
           <div><span>Blocked requests</span><strong>{number(counts.blocked)}</strong><small>{percent(counts.blocked, counts.inspected)} of inspected HTTP requests</small></div>
           <div><span>Detected threats</span><strong>{number(counts.detected)}</strong><small>Includes blocked and monitor-only matches</small></div>
-          <div><span>Active banned IPs</span><strong>{number(data.activeBans)}</strong><small>{number(figures.observedBans)} seen this period</small></div>
+          <div><span>Currently banned IPs</span><strong>{number(data.currentBans)}</strong><small>{number(figures.periodBans)} banned in this period</small></div>
           <div><span>Inspected requests</span><strong>{number(counts.inspected)}</strong><small>HTTP traffic across protected services</small></div>
         </div>
         <div className="security-split">
@@ -325,7 +325,7 @@ export default function Security({ state }) {
           <a href="https://docs.crowdsec.net/docs/appsec/intro/" target="_blank" rel="noreferrer">CrowdSec guide <ArrowUpRight size={14} /></a>
         </div>
         <div><h3>WAF compatibility exceptions</h3><p>Allow these application methods for their specific endpoints. Other WAF checks still apply.</p>
-          {[['socketIo', 'Socket.IO plain text requests', 'Skip CRS rule 920420 for plain text POSTs to /socket.io/.'], ['cs2AdminConfigPut', 'CS2 panel config update', 'Skip only CRS method rule 911100 for PUT to cs2.krychlic.com/api/skins/admin/config. Other WAF rules still inspect the request.'], ['immichMethods', 'Immich API methods', 'Skip only CRS method rule 911100 for PUT, PATCH, and DELETE on immich.krychlic.com. Other WAF rules still inspect the request.']].map(([key, label, description]) => <Switch key={key} mt="md" label={label} description={description} checked={policy.appsecExceptions?.[key] ?? true} onChange={(e) => change('appsecExceptions', { ...policy.appsecExceptions, [key]: e.currentTarget.checked })} />)}
+          {[['socketIo', 'Socket.IO plain text requests', 'Skip CRS rule 920420 for plain text POSTs to /socket.io/.'], ['immichMethods', 'Immich API methods', 'Skip only CRS method rule 911100 for PUT, PATCH, and DELETE on immich.krychlic.com. Other WAF rules still inspect the request.']].map(([key, label, description]) => <Switch key={key} mt="md" label={label} description={description} checked={policy.appsecExceptions?.[key] ?? true} onChange={(e) => change('appsecExceptions', { ...policy.appsecExceptions, [key]: e.currentTarget.checked })} />)}
         </div>
       </Stack></Paper></div>
       <Paper withBorder className="panel security-route-policy"><div className="panel-head"><h2>Service overrides</h2><Help label="About service overrides">Use monitor only while tuning IP reputation and behavioral rules. AppSec inspection is skipped in monitor and off modes because CrowdSec AppSec can create IP bans. Off also skips all other inspection for that service.</Help></div><p>Temporarily relax a service without changing protection everywhere else.</p>

@@ -106,7 +106,8 @@ export default function RoutesPage({ state, routes, pending, edgeReady, onCreate
                   <ArrowRight size={15} aria-label="to" />
                   <span>
                     {target}
-                    {!forwarding && route.kind === 'http' && target !== destination(route) && <small>{destination(route)}</small>}
+                    {/* A container name hides the port; the machine is already named. */}
+                    {!forwarding && route.kind === 'http' && target.endsWith(')') && <small>Port {route.targetPort}</small>}
                   </span>
                 </div>
                 <div className="cell-actions">

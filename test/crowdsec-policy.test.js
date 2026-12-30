@@ -7,7 +7,7 @@ import { LogStore } from '../shared/log-store.js';
 
 test('IP enforcement filters origins, supports IPv6 exceptions, honors overrides and reports unavailable decisions', async () => {
   let p = structuredClone(defaultSecurityPolicy), fail = false;
-  assert.deepEqual(p.appsecExceptions, { socketIo: true, cs2AdminConfigPut: true, immichMethods: true });
+  assert.deepEqual(p.appsecExceptions, { socketIo: true, immichMethods: true });
   const engine = new Security({ enabled: true, policy: () => ({ security: p }), request: async () => {
     if (fail) throw Error();
     return new Response(JSON.stringify([{ type: 'ban', origin: 'CAPI', scenario: 'reputation' }]));
@@ -47,6 +47,29 @@ test('security counts actual inspected traffic, does not count alert duplicates 
   assert.equal(result.decisions.reduce((sum, d) => sum + d.requests, 0), 3);
   assert.equal(result.decisions[0].method, 'POST');
   assert.equal(engine.summary({ from: '2000-01-01T00:00:00.000Z', to: '2000-01-02T00:00:00.000Z' }).counts.inspected, 0);
+});
+
+test('banned addresses count expired bans, skip removed ones and tell which are still banned', async (t) => {
+  const archive = new LogStore(':memory:'), monitor = new Monitor({ archive });
+  t.after(() => archive.close());
+  const engine = new Security({ archive, monitor, enabled: true, policy: () => ({ security: defaultSecurityPolicy }),
+    request: async () => new Response(JSON.stringify([{ type: 'ban', value: '198.51.100.1' }, { type: 'ban', value: '203.0.113.0/24' }])) });
+  engine.key = async () => 'test-key';
+  engine.admin = async (path) => path === '/status'
+    ? { available: true, alerts: [], decisions: [{ type: 'ban', origin: 'crowdsec', value: '198.51.100.9' }] } : { ok: true };
+  const hit = (address, securityEngine) => monitor.ingest(JSON.stringify({ protocol: 'http', service: 'catch-all', address, status: '403', bytes: '1',
+    signal: 'none', url: 'https://example.net/', method: 'GET', securityInspected: true, securityAction: 'Blocked', securityEngine, securityReason: 'Test' }));
+  hit('198.51.100.1', 'Reputation'); hit('203.0.113.7', 'Reputation'); hit('198.51.100.2', 'Behavior'); hit('198.51.100.3', 'Behavior');
+  hit('198.51.100.4', 'WAF');
+  monitor.add({ type: 'alert', service: 'catch-all', event: 'Scan', action: 'IP ban issued', source: '198.51.100.5' });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  await engine.release('198.51.100.3');
+  const bounds = { from: new Date(Date.now() - 60000).toISOString(), to: new Date(Date.now() + 60000).toISOString() };
+  const status = await engine.status(bounds);
+  // .1, .7 (by range) and the own ban .9 are active; .2 and .5 have expired.
+  assert.equal(status.currentBans, 3);
+  assert.equal(status.periodBans, 5);
+  assert.equal(status.banned, undefined);
 });
 
 test('overlapping edge generations import a CrowdSec alert once without changing normal log retention', (t) => {

@@ -52,15 +52,18 @@ export function serviceProxies(routes, service, port) {
     return route.targetHost === port.targetHost;
   });
 }
+export const machineName = (discovery, address) => discovery.servers.find((server) => server.address === address)?.name;
 export function destinationLabel(route, discovery) {
   if (['static', 'redirect'].includes(route.kind)) return destination(route);
   const service = discovery.services.find((service) =>
     visibleServicePorts(service).some((port) => serviceProxies([route], service, port).length),
   );
   const name = service?.name ?? route.source?.container;
-  if (!name) return samePorts(route)
-    ? (route.targetHost.includes(':') ? `[${route.targetHost}]` : route.targetHost)
-    : destination(route);
+  if (!name) {
+    const host = machineName(discovery, route.targetHost)
+      ?? (route.targetHost.includes(':') ? `[${route.targetHost}]` : route.targetHost);
+    return samePorts(route) ? host : `${host}:${route.targetPort}`;
+  }
   const server = discovery.servers.find((server) => server.id === (service?.server ?? route.source?.server));
   return `${name} (${server?.name ?? service?.serverName ?? route.source?.server ?? route.targetHost})`;
 }

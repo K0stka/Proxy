@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises';
-import { isIP } from 'node:net';
+import { BlockList, isIP } from 'node:net';
 import { unixRequest } from '../shared/http.js';
 import { Problem, parse } from '../shared/model.js';
 import { securityPolicySchema } from '../shared/security-policy.js';
@@ -25,13 +25,34 @@ function alertDetails(alert, decisions) {
 export class Security {
   constructor({ archive, monitor, policy, storage = null, request = fetch, socket = '/security-ipc/crowdsec.sock', enabled = false }) {
     Object.assign(this, { archive, monitor, policy, storage, request, socket, enabled });
-    this.cache = new Map(); this.lastAlert = Math.max(storage?.get('crowdsec-alert-cursor') ?? 0,
+    this.cache = new Map(); this.banList = null; this.lastAlert = Math.max(storage?.get('crowdsec-alert-cursor') ?? 0,
       archive?.db.prepare("SELECT MAX(json_extract(data,'$.crowdsecAlertId')) AS id FROM logs WHERE kind='alert'").get().id ?? 0); this.lastHealth = null;
   }
   admin(path, body) { return unixRequest(this.socket, path, body ? { method: 'POST', body, timeout: path === '/policy' ? 30000 : 10000 } : {}); }
   async key() {
     const config = await readFile('/security-ipc/bouncer.conf', 'utf8');
     return config.match(/^API_KEY=(.+)$/m)?.[1];
+  }
+  // Every active ban, community lists included. The controller agent's list is capped, so ask CrowdSec.
+  async activeBanList() {
+    if (!this.enabled) return null;
+    if (this.banList && Date.now() - this.banList.at < 60000) return this.banList;
+    try {
+      const response = await this.request('http://127.0.0.1:8088/v1/decisions', {
+        headers: { 'x-api-key': await this.key(), 'user-agent': 'proxy-crowdsec/1.0.0' }, signal: AbortSignal.timeout(5000), redirect: 'error',
+      });
+      if (!response.ok) return null;
+      const addresses = new Set(), ranges = new BlockList();
+      for (const d of (await response.json()) ?? []) {
+        if (d.type !== 'ban') continue;
+        const [ip, prefix] = String(d.value).split('/');
+        if (!isIP(ip)) continue;
+        if (prefix === undefined) addresses.add(ip);
+        else ranges.addSubnet(ip, Number(prefix), `ipv${isIP(ip)}`);
+      }
+      this.banList = { at: Date.now(), has: (ip) => addresses.has(ip) || Boolean(isIP(ip)) && ranges.check(ip, `ipv${isIP(ip)}`) };
+      return this.banList;
+    } catch { return null; }
   }
   async check(input) {
     if (typeof input.ip !== 'string' || !isIP(input.ip) || !/^(catch-all|management|[0-9a-f-]{36})$/.test(input.service)) throw new Problem(400, 'Invalid inspection input');
@@ -73,6 +94,7 @@ export class Security {
     await this.admin('/release', { ip });
     this.cache.clear();
     this.engineCache = null;
+    this.banList = null;
     this.monitor.add({ type: 'audit', service: 'management', event: 'security.ban.removed', source: ip, severity: 'info' });
   }
   async status(bounds = {}) {
@@ -106,12 +128,17 @@ export class Security {
     }
     const summary = await this.archive.read('securitySummary', bounds);
     const bans = (engine.decisions ?? []).filter((d) => d.type === 'ban');
-    const observedBans = new Set(summary.decisions.filter((d) => bans.some((ban) => ban.value === d.ip)).map((d) => d.ip)).size;
     const releases = new Map(this.archive.db.prepare(`SELECT json_extract(data,'$.source') AS ip, MAX(time) AS time
       FROM logs WHERE kind='audit' AND json_extract(data,'$.event')='security.ban.removed' GROUP BY ip`).all().map((r) => [r.ip, r.time]));
-    return { ...summary, policy: this.policy().security, available: Boolean(engine.available), error: engine.error,
+    const { banned, ...shown } = summary;
+    const own = new Set(bans.filter((d) => !['CAPI', 'lists'].includes(d.origin)).map((d) => d.value));
+    // A removed ban drops the address until it is banned again.
+    const seen = banned.filter((b) => !(releases.get(b.ip) >= b.time)).map((b) => b.ip);
+    const list = engine.available ? await this.activeBanList() : null;
+    const current = new Set([...own, ...seen.filter((ip) => list?.has(ip))]);
+    return { ...shown, policy: this.policy().security, available: Boolean(engine.available), error: engine.error,
       updated: engine.updated ? new Date(engine.updated * 1000).toISOString() : null, updating: !!engine.updating,
-      activeBans: engine.active_bans ?? bans.filter((d) => !['CAPI', 'lists'].includes(d.origin)).length, observedBans,
+      currentBans: current.size, periodBans: new Set([...current, ...seen]).size,
       decisions: summary.decisions.map((d) => {
         const ban = bans.find((ban) => ban.value === d.ip);
         const alert = d.engine === 'WAF' ? (engine.alerts ?? []).find((a) => a.source?.ip === d.ip) : null;

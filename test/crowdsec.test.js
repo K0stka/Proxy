@@ -61,13 +61,6 @@ test('real CrowdSec, NGINX and AppSec enforce policy and retain measured statist
     req.on('error', reject);
     req.end(options.body);
   });
-  assert.equal((await requestWithHost('cs2.krychlic.com', '/api/skins/admin/config', '198.51.100.95', {
-    method: 'PUT', headers: { accept: 'application/json', 'content-type': 'application/json',
-      'user-agent': 'ProxyIntegrationTest/1.0' }, body: '{}',
-  })).status, 404, 'CS2 config PUT must bypass only the false-positive method rule');
-  assert.equal((await requestWithHost('cs2.krychlic.com', '/api/skins/admin/other', '198.51.100.94', {
-    method: 'PUT', headers: { 'content-type': 'application/json' }, body: '{}',
-  })).status, 403, 'CS2 method exception must stay limited to the exact config path');
   for (const method of ['PUT', 'PATCH', 'DELETE']) {
     assert.equal((await requestWithHost('immich.krychlic.com', '/api/albums/test', '198.51.100.93', {
       method, headers: { 'content-type': 'application/json' }, body: '{}',
@@ -125,6 +118,11 @@ test('real CrowdSec, NGINX and AppSec enforce policy and retain measured statist
   }
   assert.equal(behavioral.action, 'Blocked', 'NGINX access logs must trigger a maintained behavioral scenario');
   assert.equal((await request('/', '198.51.100.88')).status, 403);
+  await new Promise((r) => setTimeout(r, 300));
+  security.engineCache = null;
+  const banned = await security.status();
+  assert(banned.currentBans >= 1 && banned.periodBans >= banned.currentBans, JSON.stringify(banned));
+  assert((await security.activeBanList()).has('198.51.100.88'), 'CrowdSec lists every active ban');
   await security.release('198.51.100.88');
   await security.configure({ ...policy.security, duration: '1h' });
   for (let i = 0; i < 20; i++) {

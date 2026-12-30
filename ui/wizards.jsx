@@ -1,6 +1,6 @@
 import { portRanges, formatPorts, samePorts } from '../shared/ports.js';
 import { Button, SelectField, NumberField, Disclosure } from './controls.jsx';
-import { TagsInput, Stepper, Group, Alert, TextInput, Switch, Checkbox } from '@mantine/core';
+import { Autocomplete, TagsInput, Stepper, Group, Alert, TextInput, Switch, Checkbox } from '@mantine/core';
 import React, { useState, useEffect, useRef } from 'react';
 import { useMediaQuery } from '@mantine/hooks';
 import {
@@ -29,6 +29,7 @@ import {
   kindName,
   portLabel,
   serviceEndpoints,
+  machineName,
   routeSubdomain,
 } from './routes.js';
 export function Wizard({
@@ -580,18 +581,23 @@ export default function RouteWizard({ initial, state, onClose, onSaved, publishO
             {!route.source && (
               <>
                 <div className="field-pair">
-                  <TextInput
+                  <Autocomplete
                     required
                     value={route.targetHost}
-                    onChange={(e) =>
-                      setRoute((r) => ({
-                        ...r,
-                        targetHost: e.target.value,
-                        source: null,
-                      }))
-                    }
-                    list="discovered-servers"
-                    label={'Destination IP'}
+                    onChange={(targetHost) => setRoute((r) => ({ ...r, targetHost, source: null }))}
+                    label="Destination IP"
+                    placeholder="Pick a machine or type an address"
+                    autoComplete="off"
+                    data={[...new Set(state.discovery.servers.map((server) => server.address).filter(Boolean))]}
+                    // Names are searchable too, and a chosen address still offers every machine.
+                    filter={({ options, search }) => {
+                      const query = search.trim().toLowerCase();
+                      if (options.some((option) => option.value === search)) return options;
+                      return options.filter((option) => `${option.value} ${machineName(state.discovery, option.value)}`.toLowerCase().includes(query));
+                    }}
+                    renderOption={({ option }) => (
+                      <span className="server-option"><b>{machineName(state.discovery, option.value)}</b><small>{option.value}</small></span>
+                    )}
                   />
                   {!samePorts(route) && (
                     <NumberField
@@ -610,15 +616,6 @@ export default function RouteWizard({ initial, state, onClose, onSaved, publishO
                     />
                   )}
                 </div>
-                <datalist id="discovered-servers">
-                  {state.discovery.servers
-                    .filter((server) => server.address)
-                    .map((t) => (
-                      <option key={t.id} value={t.address}>
-                        {t.name}
-                      </option>
-                    ))}
-                </datalist>
               </>
             )}
             {route.source && (

@@ -1,25 +1,31 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import { Notification } from '@mantine/core';
-import { Check, CircleAlert } from 'lucide-react';
+import { Check, CircleAlert, X } from 'lucide-react';
 
 const ToastContext = createContext();
 
 function Toast({ item, dismiss }) {
+  const duration = item.error ? 8000 : 4000;
+  // Reading or reaching for a toast holds it on screen.
+  const [held, setHeld] = useState(false);
   useEffect(() => {
-    const timer = setTimeout(() => dismiss(item.id), item.error ? 8000 : 4000);
+    if (held) return;
+    const timer = setTimeout(() => dismiss(item.id), duration);
     return () => clearTimeout(timer);
-  }, [item, dismiss]);
+  }, [item, dismiss, duration, held]);
   return (
-    <Notification
-      withBorder
+    <div
+      className={`toast ${item.error ? 'bad' : 'ok'}${held ? ' held' : ''}`}
       role={item.error ? 'alert' : 'status'}
-      color={item.error ? 'red' : 'cyan'}
-      icon={item.error ? <CircleAlert size={18} /> : <Check size={18} />}
-      onClose={() => dismiss(item.id)}
-      closeButtonProps={{ 'aria-label': 'Dismiss notification' }}
+      onPointerEnter={() => setHeld(true)}
+      onPointerLeave={() => setHeld(false)}
+      onFocus={() => setHeld(true)}
+      onBlur={() => setHeld(false)}
     >
-      {item.message}
-    </Notification>
+      <span className="toast-icon">{item.error ? <CircleAlert size={17} /> : <Check size={17} />}</span>
+      <p>{item.message}</p>
+      <button type="button" aria-label="Dismiss notification" onClick={() => dismiss(item.id)}><X size={15} /></button>
+      <i style={{ animationDuration: `${duration}ms` }} />
+    </div>
   );
 }
 
