@@ -49,14 +49,14 @@ test('route rows truncate only long source ports and omit repeated destination p
     const input = route({ kind, ports });
     assert.equal(listener(input, true), `203.0.113.10:${ports.slice(0, 20)}…`);
     assert.equal(listener(input), `203.0.113.10:${ports}`);
-    assert.equal(destinationLabel(input, discovery), input.targetHost);
-    assert.equal(destinationLabel({ ...input, targetHost: '2001:db8::1' }, discovery), '[2001:db8::1]');
+    assert.equal(destinationLabel(input, discovery).name, input.targetHost);
+    assert.equal(destinationLabel({ ...input, targetHost: '2001:db8::1' }, discovery).name, '[2001:db8::1]');
   }
   for (const ports of ['27015', '27015, 27020, 30-300']) {
     const input = route({ kind: 'udp', ports });
     assert.equal(listener(input, true), listener(input));
   }
-  assert.equal(destinationLabel(route({ kind: 'tcp', ports: '27015', targetPort: 8080 }), discovery), '100.101.102.103:8080');
+  assert.equal(destinationLabel(route({ kind: 'tcp', ports: '27015', targetPort: 8080 }), discovery).name, '100.101.102.103:8080');
   const website = route({ kind: 'http', hostname: 'example.com' });
   assert.equal(listener(website, true), 'example.com');
 });

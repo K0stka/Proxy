@@ -75,7 +75,7 @@ test('root and nested redirect rules retain their URLs in UI labels without matc
   const child = redirect();
   assert.equal(listener(child), 'krychlic.com/something');
   assert.equal(destination(child), child.redirectURL);
-  assert.equal(destinationLabel(child, { services: [], servers: [] }), child.redirectURL);
+  assert.equal(destinationLabel(child, { services: [], servers: [] }).name, child.redirectURL);
   assert.deepEqual(serviceProxies([child], { ports: [] }, { protocol: 'tcp' }), []);
   const root = redirect({ path: '/', redirectURL: 'https://example.net/', redirectStatus: 301 });
   const output = render(policy(), snapshot([root, child]), options);

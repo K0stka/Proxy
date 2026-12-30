@@ -53,19 +53,20 @@ export function serviceProxies(routes, service, port) {
   });
 }
 export const machineName = (discovery, address) => discovery.servers.find((server) => server.address === address)?.name;
+// Where a route points: the service behind it when known, and the machine and port.
 export function destinationLabel(route, discovery) {
-  if (['static', 'redirect'].includes(route.kind)) return destination(route);
+  if (['static', 'redirect'].includes(route.kind)) return { name: destination(route) };
   const service = discovery.services.find((service) =>
     visibleServicePorts(service).some((port) => serviceProxies([route], service, port).length),
   );
   const name = service?.name ?? route.source?.container;
-  if (!name) {
-    const host = machineName(discovery, route.targetHost)
-      ?? (route.targetHost.includes(':') ? `[${route.targetHost}]` : route.targetHost);
-    return samePorts(route) ? host : `${host}:${route.targetPort}`;
-  }
-  const server = discovery.servers.find((server) => server.id === (service?.server ?? route.source?.server));
-  return `${name} (${server?.name ?? service?.serverName ?? route.source?.server ?? route.targetHost})`;
+  const server = name && discovery.servers.find((server) => server.id === (service?.server ?? route.source?.server));
+  const host = (name ? server?.name ?? service?.serverName ?? route.source?.server : machineName(discovery, route.targetHost))
+    ?? (route.targetHost.includes(':') ? `[${route.targetHost}]` : route.targetHost);
+  const all = samePorts(route) && (route.ports || formatPorts(portRanges(route)));
+  const address = `${host}:${all ? (all.length > 20 ? `${all.slice(0, 20)}…` : all) : route.targetPort}`;
+  // Without a service, repeating the public ports says nothing more than the machine does.
+  return name ? { name, address } : { name: all ? host : address };
 }
 export function serviceEndpoints(services, kind) {
   const protocol = kind === 'udp' ? 'udp' : 'tcp';

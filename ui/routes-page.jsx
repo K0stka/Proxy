@@ -65,7 +65,7 @@ export default function RoutesPage({ state, routes, pending, edgeReady, onCreate
   const flags = { problems: (row) => ['bad', 'warn'].includes(row.status.tone), disabled: (row) => !row.route.published };
   const query = search.trim().toLowerCase();
   const found = rows.filter(({ route, target }) =>
-    !query || [route.name, listener(route), target, destination(route)].some((text) => text.toLowerCase().includes(query)));
+    !query || [route.name, listener(route), target.name, target.address ?? '', destination(route)].some((text) => text.toLowerCase().includes(query)));
   const shown = found.filter((row) => (type === 'all' || row.route.kind === type) && (!only || flags[only](row)));
   const reset = () => { setType('all'); setOnly(null); setSearch(''); };
   return (
@@ -105,9 +105,8 @@ export default function RoutesPage({ state, routes, pending, edgeReady, onCreate
                 <div className="cell-target">
                   <ArrowRight size={15} aria-label="to" />
                   <span>
-                    {target}
-                    {/* A container name hides the port; the machine is already named. */}
-                    {!forwarding && route.kind === 'http' && target.endsWith(')') && <small>Port {route.targetPort}</small>}
+                    {target.name}
+                    {target.address && <small>{target.address}</small>}
                   </span>
                 </div>
                 <div className="cell-actions">

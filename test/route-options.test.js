@@ -88,12 +88,12 @@ test('route destinations identify discovered services and hosts, retaining custo
     }],
   };
   const custom = route({ targetHost: '100.101.102.103', targetPort: 2283 });
-  assert.equal(destinationLabel(custom, discovery), 'Photos (Home server)');
-  assert.equal(destinationLabel(route({ targetHost: '100.101.102.103', targetPort: 9000 }), discovery), '100.101.102.103:9000');
-  assert.equal(destinationLabel(route({ kind: 'udp', ports: '27980', targetHost: '100.89.5.109' }), { services: [], servers: [{ id: 'h', name: 'BytTorrent', address: '100.89.5.109' }] }), 'BytTorrent');
-  assert.equal(destinationLabel(route({ kind: 'static', staticSite: { directory: 'portfolio' } }), discovery), '/sites/portfolio');
-  assert.equal(destinationLabel(route({ source: { server: 'home', container: 'Old photos', containerPort: 2283 } }),
-    { ...discovery, services: [] }), 'Old photos (Home server)');
-  assert.equal(destinationLabel(route({ source: { server: 'offline', container: 'Photos', containerPort: 2283 } }),
-    { servers: [], services: [] }), 'Photos (offline)');
+  assert.deepEqual(destinationLabel(custom, discovery), { name: 'Photos', address: 'Home server:2283' });
+  assert.deepEqual(destinationLabel(route({ targetHost: '100.101.102.103', targetPort: 9000 }), discovery), { name: '100.101.102.103:9000' });
+  assert.deepEqual(destinationLabel(route({ kind: 'udp', ports: '27980', targetHost: '100.89.5.109' }), { services: [], servers: [{ id: 'h', name: 'BytTorrent', address: '100.89.5.109' }] }), { name: 'BytTorrent' });
+  assert.deepEqual(destinationLabel(route({ kind: 'static', staticSite: { directory: 'portfolio' } }), discovery), { name: '/sites/portfolio' });
+  assert.deepEqual(destinationLabel(route({ source: { server: 'home', container: 'Old photos', containerPort: 2283 } }),
+    { ...discovery, services: [] }), { name: 'Old photos', address: 'Home server:3000' });
+  assert.deepEqual(destinationLabel(route({ source: { server: 'offline', container: 'Photos', containerPort: 2283 } }),
+    { servers: [], services: [] }), { name: 'Photos', address: 'offline:3000' });
 });
