@@ -69,7 +69,10 @@ test('banned addresses count expired bans, skip removed ones and tell which are 
   // .1, .7 (by range) and the own ban .9 are active; .2 and .5 have expired.
   assert.equal(status.currentBans, 3);
   assert.equal(status.periodBans, 5);
-  assert.equal(status.banned, undefined);
+  // The period changes what was banned then, never what is banned now.
+  const earlier = await engine.status({ from: '2000-01-01T00:00:00.000Z', to: '2000-01-02T00:00:00.000Z' });
+  assert.equal(earlier.currentBans, 3);
+  assert.equal(earlier.periodBans, 3);
 });
 
 test('overlapping edge generations import a CrowdSec alert once without changing normal log retention', (t) => {

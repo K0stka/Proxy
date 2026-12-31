@@ -268,6 +268,17 @@ export class LogStore {
     this.summaryCache = { at: this.now(), key, value };
     return value;
   }
+  bannedAddresses({ from = new Date(this.now() - LOG_DAYS * 86400000).toISOString(), to = new Date(this.now() + 1000).toISOString() } = {}) {
+    this.flush();
+    // Addresses seen under a ban: traffic that met a ban decision, and bans CrowdSec issued.
+    return this.db.prepare(`SELECT ip, MAX(time) AS time FROM (
+      SELECT json_extract(data,'$.source') AS ip, time FROM logs ${rollupReady(this.db) ? 'INDEXED BY log_security' : ''}
+        WHERE kind='traffic' AND time>=? AND time<? AND json_extract(data,'$.securityInspected')=1
+        AND json_extract(data,'$.securityAction') IN ('Blocked','Detected') AND json_extract(data,'$.securityEngine') IN ('Behavior','Reputation')
+      UNION ALL SELECT json_extract(data,'$.source'), time FROM logs
+        WHERE kind='alert' AND time>=? AND time<? AND json_extract(data,'$.action')='IP ban issued'
+      ) WHERE ip IS NOT NULL GROUP BY ip`).all(from, to, from, to);
+  }
   securitySummary({ from = new Date(this.now() - 86400000).toISOString(), to = new Date(this.now()).toISOString() } = {}) {
     this.flush();
     return this.snapshot(() => {
@@ -312,15 +323,7 @@ export class LogStore {
             reason: d.securityReason || 'CrowdSec match', rule: d.securityReason || 'CrowdSec match',
             host, service: d.service, path: d.url ?? '', requests: row.requests, time: row.time };
         });
-      // Addresses seen under a ban: traffic that met a ban decision, and bans CrowdSec issued.
-      const banned = this.db.prepare(`SELECT ip, MAX(time) AS time FROM (
-        SELECT json_extract(data,'$.source') AS ip, time FROM logs ${ready ? 'INDEXED BY log_security' : ''}
-          WHERE kind='traffic' AND time>=? AND time<? AND json_extract(data,'$.securityInspected')=1
-          AND json_extract(data,'$.securityAction') IN ('Blocked','Detected') AND json_extract(data,'$.securityEngine') IN ('Behavior','Reputation')
-        UNION ALL SELECT json_extract(data,'$.source'), time FROM logs
-          WHERE kind='alert' AND time>=? AND time<? AND json_extract(data,'$.action')='IP ban issued'
-        ) WHERE ip IS NOT NULL GROUP BY ip`).all(from, to, from, to);
-      return { counts, buckets, decisions, banned, services: [...targets.values()] };
+      return { counts, buckets, decisions, services: [...targets.values()] };
     });
   }
   // Keeps the statements of one report consistent while other generations write.

@@ -25,7 +25,7 @@ function alertDetails(alert, decisions) {
 export class Security {
   constructor({ archive, monitor, policy, storage = null, request = fetch, socket = '/security-ipc/crowdsec.sock', enabled = false }) {
     Object.assign(this, { archive, monitor, policy, storage, request, socket, enabled });
-    this.cache = new Map(); this.banList = null; this.lastAlert = Math.max(storage?.get('crowdsec-alert-cursor') ?? 0,
+    this.cache = new Map(); this.banList = null; this.recent = null; this.lastAlert = Math.max(storage?.get('crowdsec-alert-cursor') ?? 0,
       archive?.db.prepare("SELECT MAX(json_extract(data,'$.crowdsecAlertId')) AS id FROM logs WHERE kind='alert'").get().id ?? 0); this.lastHealth = null;
   }
   admin(path, body) { return unixRequest(this.socket, path, body ? { method: 'POST', body, timeout: path === '/policy' ? 30000 : 10000 } : {}); }
@@ -53,6 +53,12 @@ export class Security {
       this.banList = { at: Date.now(), has: (ip) => addresses.has(ip) || Boolean(isIP(ip)) && ranges.check(ip, `ipv${isIP(ip)}`) };
       return this.banList;
     } catch { return null; }
+  }
+  // Every address met under a ban while logs are kept: what "currently banned" is drawn from,
+  // so the selected period cannot change it. A month of logs is not worth rereading every poll.
+  async recentlyBanned() {
+    if (!this.recent || Date.now() - this.recent.at >= 60000) this.recent = { at: Date.now(), rows: await this.archive.read('bannedAddresses') };
+    return this.recent.rows;
   }
   async check(input) {
     if (typeof input.ip !== 'string' || !isIP(input.ip) || !/^(catch-all|management|[0-9a-f-]{36})$/.test(input.service)) throw new Problem(400, 'Invalid inspection input');
@@ -130,13 +136,13 @@ export class Security {
     const bans = (engine.decisions ?? []).filter((d) => d.type === 'ban');
     const releases = new Map(this.archive.db.prepare(`SELECT json_extract(data,'$.source') AS ip, MAX(time) AS time
       FROM logs WHERE kind='audit' AND json_extract(data,'$.event')='security.ban.removed' GROUP BY ip`).all().map((r) => [r.ip, r.time]));
-    const { banned, ...shown } = summary;
     const own = new Set(bans.filter((d) => !['CAPI', 'lists'].includes(d.origin)).map((d) => d.value));
     // A removed ban drops the address until it is banned again.
-    const seen = banned.filter((b) => !(releases.get(b.ip) >= b.time)).map((b) => b.ip);
+    const kept = (rows) => rows.filter((b) => !(releases.get(b.ip) >= b.time)).map((b) => b.ip);
+    const seen = kept(await this.archive.read('bannedAddresses', bounds));
     const list = engine.available ? await this.activeBanList() : null;
-    const current = new Set([...own, ...seen.filter((ip) => list?.has(ip))]);
-    return { ...shown, policy: this.policy().security, available: Boolean(engine.available), error: engine.error,
+    const current = new Set([...own, ...kept(await this.recentlyBanned()).filter((ip) => list?.has(ip))]);
+    return { ...summary, policy: this.policy().security, available: Boolean(engine.available), error: engine.error,
       updated: engine.updated ? new Date(engine.updated * 1000).toISOString() : null, updating: !!engine.updating,
       currentBans: current.size, periodBans: new Set([...current, ...seen]).size,
       decisions: summary.decisions.map((d) => {
