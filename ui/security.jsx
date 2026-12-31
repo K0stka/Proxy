@@ -107,7 +107,7 @@ function SourceDrawer({ source, allowed, busy, onClose, onAllow, onRelease }) {
             <Fields items={[
               ['Outcome', <span className={`pill tone-${tone(decision)}`}>{decisionAction(decision)}</span>],
               ['Threat', explanation.threat], ['Rule', explanation.rule], ['Decided by', decision.engine], ['Service', decision.host],
-              ['Request', <code>{`${decision.method || 'Request'} ${decision.path}`}</code>],
+              ['Request', decision.path ? <code>{`${decision.method || 'Request'} ${decision.path}`}</code> : 'None logged'],
               ['Enforcement', decision.banned ? 'Active IP ban · requests stopped at the edge' : decision.action === 'Blocked' ? 'This request received HTTP 403 at the edge' : 'Request allowed'],
               ['Blocked requests', number(decision.requests)], ['Last seen', formatDateTime(decision.time)],
               ['Expires', decision.expires ? duration(decision.expires) : '—'],
@@ -154,7 +154,7 @@ function Sources({ decisions, names, filters, setFilters, query, setQuery, onOpe
     <ValueMenu fields={fields} filters={filters} onChange={setFilters}>
     <Paper withBorder className="panel">
       <div className="panel-head"><h2>Who was stopped</h2>
-        <span className="muted">{number(sources.length)} {sources.length === 1 ? 'address' : 'addresses'} · {number(visible.length)} of {number(decisions.length)} latest decisions</span></div>
+        <span className="muted">{number(sources.length)} {sources.length === 1 ? 'address' : 'addresses'} · {number(visible.length)} of {number(decisions.length)} decisions</span></div>
       <FilterBar className="inline" fields={fields} filters={filters} onChange={setFilters} quick={quick}
         placeholder="Search IP, threat or service" onSearch={setQuery}
         extra={query ? [{ label: 'Search', text: `Matches ${query}`, onRemove: () => setQuery('') }] : []}

@@ -113,10 +113,18 @@ export class Security {
     // A removed ban drops the address from the period until it is banned again.
     const affected = (await this.archive.read('bannedAddresses', bounds))
       .filter((b) => !(releases.get(b.ip) >= b.time)).map((b) => b.ip);
+    // Every ban is listed, also when its last request is older than the latest entries.
+    const unlisted = [...current].filter((ip) => !summary.decisions.some((d) => d.ip === ip));
+    const logged = unlisted.length ? await this.archive.read('decisionsFor', unlisted, bounds) : [];
+    const silent = unlisted.filter((ip) => !logged.some((d) => d.ip === ip)).map((ip) => {
+      const reason = bans.find((d) => d.value === ip).scenario || 'CrowdSec match';
+      return { id: `ban:${ip}`, ip, action: 'Blocked', engine: 'Behavior', method: '', reason, rule: reason, host: '', service: null, path: '',
+        requests: 0, time: (engine.alerts ?? []).find((a) => a.source?.ip === ip)?.created_at ?? null };
+    });
     return { ...summary, policy: this.policy().security, available: Boolean(engine.available), error: engine.error,
       updated: engine.updated ? new Date(engine.updated * 1000).toISOString() : null, updating: !!engine.updating,
       currentBans: current.size, periodBans: new Set([...current, ...affected]).size,
-      decisions: summary.decisions.map((d) => {
+      decisions: [...summary.decisions, ...logged, ...silent].map((d) => {
         const ban = bans.find((ban) => ban.value === d.ip);
         const alert = d.engine === 'WAF' ? (engine.alerts ?? []).find((a) => a.source?.ip === d.ip) : null;
         const allowed = this.policy().security.exceptions.some((item) => sameIP(item.ip, d.ip));

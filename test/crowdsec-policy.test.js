@@ -65,10 +65,16 @@ test('banned addresses are those of our own bans, current ones regardless of the
   assert.equal(status.currentBans, 1);
   // .2 and .5 have expired, .9 is still active; community list and WAF-only addresses never count.
   assert.equal(status.periodBans, 3);
-  assert.deepEqual(status.decisions.filter((d) => d.banned), []);
+  // A ban with no logged request is still listed.
+  assert.deepEqual(status.decisions.filter((d) => d.banned).map((d) => [d.ip, d.requests, d.path]), [['198.51.100.9', 0, '']]);
   const earlier = await engine.status({ from: '2000-01-01T00:00:00.000Z', to: '2000-01-02T00:00:00.000Z' });
   assert.equal(earlier.currentBans, 1);
   assert.equal(earlier.periodBans, 1);
+  // A banned address whose requests fall outside the period keeps its details, with no blocks counted there.
+  hit('198.51.100.9', 'Behavior');
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  const older = await engine.status({ from: '2000-01-01T00:00:00.000Z', to: '2000-01-02T00:00:00.000Z' });
+  assert.deepEqual(older.decisions.map((d) => [d.ip, d.requests, d.path, d.banned]), [['198.51.100.9', 0, 'https://example.net/', true]]);
 });
 
 test('overlapping edge generations import a CrowdSec alert once without changing normal log retention', (t) => {

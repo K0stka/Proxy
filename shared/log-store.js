@@ -97,6 +97,14 @@ export function logQuery(params) {
   return { before: before === null ? null : Number(before), beforeTime: beforeTime === null ? null : new Date(beforeTime).toISOString(), service, services, kind, source, columns: columnFilters(params.get('columns') ?? '{}'), hideUptimeKuma: hideUptimeKuma === 'true', hideCS2Renderer: hideCS2Renderer === 'true', hideManagement: hideManagement === 'true', ...logBounds(params) };
 }
 
+function decisionRow(row) {
+  const d = JSON.parse(row.data); let host = d.service;
+  try { host = new URL(d.url).hostname; } catch {}
+  return { id: `${d.source}:${d.securityEngine}:${d.securityReason}`, ip: d.source, action: d.securityAction, engine: d.securityEngine,
+    method: d.method,
+    reason: d.securityReason || 'CrowdSec match', rule: d.securityReason || 'CrowdSec match',
+    host, service: d.service, path: d.url ?? '', requests: row.requests, time: row.time };
+}
 export class LogStore {
   constructor(file, { now = Date.now, maxBytes = LOG_BYTES, onAppend = () => {}, readOnly = false } = {}) {
     this.file = file; this.now = now; this.maxBytes = maxBytes; this.onAppend = onAppend; this.pending = []; this.error = null;
@@ -279,6 +287,15 @@ export class LogStore {
         WHERE kind='alert' AND time>=? AND time<? AND json_extract(data,'$.action')='IP ban issued'
       ) WHERE ip IS NOT NULL GROUP BY ip`).all(from, to, from, to);
   }
+  // The latest stopped request of each address, however old, with its blocks inside the period.
+  decisionsFor(sources, { from = new Date(this.now() - 86400000).toISOString(), to = new Date(this.now()).toISOString() } = {}) {
+    this.flush();
+    return this.db.prepare(`SELECT data, MAX(time) AS time,
+      SUM(json_extract(data,'$.securityAction')='Blocked' AND time>=? AND time<?) AS requests FROM logs ${rollupReady(this.db) ? 'INDEXED BY log_security' : ''}
+      WHERE kind='traffic' AND json_extract(data,'$.securityInspected')=1 AND json_extract(data,'$.securityAction') IN ('Blocked','Detected')
+      AND json_extract(data,'$.source') IN (SELECT value FROM json_each(?)) GROUP BY json_extract(data,'$.source')`)
+      .all(from, to, JSON.stringify(sources)).map(decisionRow);
+  }
   securitySummary({ from = new Date(this.now() - 86400000).toISOString(), to = new Date(this.now()).toISOString() } = {}) {
     this.flush();
     return this.snapshot(() => {
@@ -315,14 +332,7 @@ export class LogStore {
         SUM(json_extract(data,'$.securityAction')='Blocked') AS requests FROM logs ${ready ? 'INDEXED BY log_security' : ''}
         WHERE kind='traffic' AND time>=? AND time<? AND json_extract(data,'$.securityInspected')=1
         AND json_extract(data,'$.securityAction') IN ('Blocked','Detected') GROUP BY json_extract(data,'$.source'), json_extract(data,'$.securityEngine'), json_extract(data,'$.securityReason') ORDER BY time DESC LIMIT 100`)
-        .all(from, to).map((row) => {
-          const d = JSON.parse(row.data); let host = d.service;
-          try { host = new URL(d.url).hostname; } catch {}
-          return { id: `${d.source}:${d.securityEngine}:${d.securityReason}`, ip: d.source, action: d.securityAction, engine: d.securityEngine,
-            method: d.method,
-            reason: d.securityReason || 'CrowdSec match', rule: d.securityReason || 'CrowdSec match',
-            host, service: d.service, path: d.url ?? '', requests: row.requests, time: row.time };
-        });
+        .all(from, to).map(decisionRow);
       return { counts, buckets, decisions, services: [...targets.values()] };
     });
   }
