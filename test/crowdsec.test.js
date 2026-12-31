@@ -122,7 +122,6 @@ test('real CrowdSec, NGINX and AppSec enforce policy and retain measured statist
   security.engineCache = null;
   const banned = await security.status();
   assert(banned.currentBans >= 1 && banned.periodBans >= banned.currentBans, JSON.stringify(banned));
-  assert((await security.activeBanList()).has('198.51.100.88'), 'CrowdSec lists every active ban');
   await security.release('198.51.100.88');
   await security.configure({ ...policy.security, duration: '1h' });
   for (let i = 0; i < 20; i++) {

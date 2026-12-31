@@ -268,13 +268,13 @@ export class LogStore {
     this.summaryCache = { at: this.now(), key, value };
     return value;
   }
-  bannedAddresses({ from = new Date(this.now() - LOG_DAYS * 86400000).toISOString(), to = new Date(this.now() + 1000).toISOString() } = {}) {
+  bannedAddresses({ from = new Date(this.now() - 86400000).toISOString(), to = new Date(this.now()).toISOString() } = {}) {
     this.flush();
-    // Addresses seen under a ban: traffic that met a ban decision, and bans CrowdSec issued.
+    // Addresses under one of our own bans: traffic it stopped, and the bans CrowdSec issued.
     return this.db.prepare(`SELECT ip, MAX(time) AS time FROM (
       SELECT json_extract(data,'$.source') AS ip, time FROM logs ${rollupReady(this.db) ? 'INDEXED BY log_security' : ''}
         WHERE kind='traffic' AND time>=? AND time<? AND json_extract(data,'$.securityInspected')=1
-        AND json_extract(data,'$.securityAction') IN ('Blocked','Detected') AND json_extract(data,'$.securityEngine') IN ('Behavior','Reputation')
+        AND json_extract(data,'$.securityAction') IN ('Blocked','Detected') AND json_extract(data,'$.securityEngine')='Behavior'
       UNION ALL SELECT json_extract(data,'$.source'), time FROM logs
         WHERE kind='alert' AND time>=? AND time<? AND json_extract(data,'$.action')='IP ban issued'
       ) WHERE ip IS NOT NULL GROUP BY ip`).all(from, to, from, to);

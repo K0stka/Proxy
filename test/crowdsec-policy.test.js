@@ -49,30 +49,26 @@ test('security counts actual inspected traffic, does not count alert duplicates 
   assert.equal(engine.summary({ from: '2000-01-01T00:00:00.000Z', to: '2000-01-02T00:00:00.000Z' }).counts.inspected, 0);
 });
 
-test('banned addresses count expired bans, skip removed ones and tell which are still banned', async (t) => {
+test('banned addresses are those of our own bans, current ones regardless of the period', async (t) => {
   const archive = new LogStore(':memory:'), monitor = new Monitor({ archive });
   t.after(() => archive.close());
-  const engine = new Security({ archive, monitor, enabled: true, policy: () => ({ security: defaultSecurityPolicy }),
-    request: async () => new Response(JSON.stringify([{ type: 'ban', value: '198.51.100.1' }, { type: 'ban', value: '203.0.113.0/24' }])) });
-  engine.key = async () => 'test-key';
-  engine.admin = async (path) => path === '/status'
-    ? { available: true, alerts: [], decisions: [{ type: 'ban', origin: 'crowdsec', value: '198.51.100.9' }] } : { ok: true };
+  const engine = new Security({ archive, monitor, enabled: true, policy: () => ({ security: defaultSecurityPolicy }) });
+  engine.admin = async (path) => path === '/status' ? { available: true, alerts: [], decisions: [
+    { type: 'ban', origin: 'crowdsec', value: '198.51.100.9' }, { type: 'ban', origin: 'CAPI', value: '198.51.100.1' }] } : { ok: true };
   const hit = (address, securityEngine) => monitor.ingest(JSON.stringify({ protocol: 'http', service: 'catch-all', address, status: '403', bytes: '1',
     signal: 'none', url: 'https://example.net/', method: 'GET', securityInspected: true, securityAction: 'Blocked', securityEngine, securityReason: 'Test' }));
-  hit('198.51.100.1', 'Reputation'); hit('203.0.113.7', 'Reputation'); hit('198.51.100.2', 'Behavior'); hit('198.51.100.3', 'Behavior');
-  hit('198.51.100.4', 'WAF');
+  hit('198.51.100.1', 'Reputation'); hit('198.51.100.2', 'Behavior'); hit('198.51.100.3', 'Behavior'); hit('198.51.100.4', 'WAF');
   monitor.add({ type: 'alert', service: 'catch-all', event: 'Scan', action: 'IP ban issued', source: '198.51.100.5' });
   await new Promise((resolve) => setTimeout(resolve, 5));
   await engine.release('198.51.100.3');
-  const bounds = { from: new Date(Date.now() - 60000).toISOString(), to: new Date(Date.now() + 60000).toISOString() };
-  const status = await engine.status(bounds);
-  // .1, .7 (by range) and the own ban .9 are active; .2 and .5 have expired.
-  assert.equal(status.currentBans, 3);
-  assert.equal(status.periodBans, 5);
-  // The period changes what was banned then, never what is banned now.
+  const status = await engine.status({ from: new Date(Date.now() - 60000).toISOString(), to: new Date(Date.now() + 60000).toISOString() });
+  assert.equal(status.currentBans, 1);
+  // .2 and .5 have expired, .9 is still active; community list and WAF-only addresses never count.
+  assert.equal(status.periodBans, 3);
+  assert.deepEqual(status.decisions.filter((d) => d.banned), []);
   const earlier = await engine.status({ from: '2000-01-01T00:00:00.000Z', to: '2000-01-02T00:00:00.000Z' });
-  assert.equal(earlier.currentBans, 3);
-  assert.equal(earlier.periodBans, 3);
+  assert.equal(earlier.currentBans, 1);
+  assert.equal(earlier.periodBans, 1);
 });
 
 test('overlapping edge generations import a CrowdSec alert once without changing normal log retention', (t) => {
