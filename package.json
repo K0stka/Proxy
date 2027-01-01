@@ -20,8 +20,8 @@
     "hooks:install": "git config --local core.hooksPath .githooks"
   },
   "dependencies": {
-    "@mantine/core": "9.9.2",
-    "@mantine/hooks": "9.9.2",
+    "@mantine/core": "9.9.3",
+    "@mantine/hooks": "9.9.3",
     "@simplewebauthn/browser": "14.2.0",
     "@simplewebauthn/server": "14.2.1",
     "lucide-react": "0.577.0",
